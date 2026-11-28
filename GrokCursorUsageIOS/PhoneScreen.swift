@@ -58,10 +58,42 @@ struct PhoneScreen: View {
             VStack(alignment: .leading, spacing: IOSGlass.stackSpacing) {
                 header
                 if let snapshot = reader.snapshot {
-                    if snapshot.bars.isEmpty {
+                    if !snapshotHasAnyService(snapshot) {
                         emptyPools
                     } else {
-                        subscriptionCard(snapshot)
+                        if showsGrokOrCursor(snapshot) {
+                            subscriptionCard(snapshot)
+                        }
+                        if showsService(.claude, in: snapshot), !snapshot.claudeWindows.isEmpty {
+                            PlanUsagePhoneCard(
+                                title: snapshot.claudeCardTitle,
+                                windows: snapshot.claudeWindows,
+                                now: now
+                            )
+                        }
+                        if showsService(.gemini, in: snapshot) {
+                            ForEach(GeminiUsageParsing.cardSections(from: snapshot.geminiWindows)) { section in
+                                PlanUsagePhoneCard(
+                                    title: section.title,
+                                    windows: section.windows,
+                                    now: now
+                                )
+                            }
+                        }
+                        if showsService(.openai, in: snapshot), !snapshot.openaiWindows.isEmpty {
+                            PlanUsagePhoneCard(
+                                title: snapshot.openaiCardTitle,
+                                windows: snapshot.openaiWindows,
+                                now: now
+                            )
+                        }
+                        if showsService(.copilot, in: snapshot), !snapshot.copilotWindows.isEmpty {
+                            PlanUsagePhoneCard(
+                                title: snapshot.copilotCardTitle,
+                                windows: snapshot.copilotWindows,
+                                now: now
+                            )
+                        }
                     }
                 } else {
                     emptyState
@@ -90,7 +122,7 @@ struct PhoneScreen: View {
         VStack(alignment: .leading, spacing: IOSGlass.headerSpacing) {
             VStack(alignment: .leading, spacing: IOSGlass.titleStampSpacing) {
                 HStack(alignment: .center, spacing: 12) {
-                    Text("Grok & Cursor Usage")
+                    Text("AI Usage Meter")
                         .font(.largeTitle.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(2)
@@ -215,12 +247,129 @@ struct PhoneScreen: View {
         .accessibilityLabel("No usage pools on this Mac")
     }
 
+    private func showsService(_ service: AIService, in snapshot: QuotaSnapshot) -> Bool {
+        if snapshot.enabledServices.isEmpty {
+            return true
+        }
+        return snapshot.enabledServices.contains(service)
+    }
+
+    private func showsGrokOrCursor(_ snapshot: QuotaSnapshot) -> Bool {
+        if snapshot.enabledServices.isEmpty {
+            return !snapshot.bars.isEmpty
+        }
+        return snapshot.enabledServices.contains(.grok) || snapshot.enabledServices.contains(.cursor)
+    }
+
+    private func snapshotHasAnyService(_ snapshot: QuotaSnapshot) -> Bool {
+        if showsGrokOrCursor(snapshot) && !snapshot.bars.isEmpty { return true }
+        if showsService(.claude, in: snapshot) && !snapshot.claudeWindows.isEmpty { return true }
+        if showsService(.gemini, in: snapshot) && !snapshot.geminiWindows.isEmpty { return true }
+        if showsService(.openai, in: snapshot) && !snapshot.openaiWindows.isEmpty { return true }
+        if showsService(.copilot, in: snapshot) && !snapshot.copilotWindows.isEmpty { return true }
+        return false
+    }
+
     private func subscriptionCard(_ snapshot: QuotaSnapshot) -> some View {
         UltraUsagePhoneCard(
             bars: snapshot.bars,
             poolShares: snapshot.poolShares,
             now: now
         )
+    }
+}
+
+private struct PlanUsagePhoneCard<Window: PlanWindowReading>: View {
+    let title: String
+    let windows: [Window]
+    let now: Date
+
+    var body: some View {
+        ViewerGlassCard {
+            VStack(alignment: .leading, spacing: 10) {
+                if windows.isEmpty {
+                    cardTitle
+                }
+                ForEach(Array(windows.enumerated()), id: \.element.id) { index, window in
+                    meter(window, showsCardTitle: index == 0)
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private var cardTitle: some View {
+        Text(title)
+            .font(.title2.weight(.semibold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func meter(_ window: Window, showsCardTitle: Bool) -> some View {
+        let pace = window.pace(at: now)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .bottom, spacing: 6) {
+                VStack(alignment: .leading, spacing: 0) {
+                    if showsCardTitle {
+                        cardTitle
+                    }
+                    Text(window.title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                Spacer(minLength: 4)
+                if window.isCurrent(at: now) {
+                    VStack(alignment: .trailing, spacing: 1) {
+                        Text(window.usedText)
+                            .font(.callout.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(usageFillColor(displayedPercent: window.displayedPercent))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        if let pace {
+                            Text(pace.text)
+                                .font(.callout.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(subscriptionPaceColor(pace))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                    }
+                }
+            }
+
+            if window.isCurrent(at: now) {
+                PhoneSegmentedAllowanceBar(
+                    segments: [
+                        PhoneSegmentedAllowanceBar.Segment(
+                            id: window.id,
+                            fraction: window.fillFraction,
+                            color: usageFillColor(displayedPercent: window.displayedPercent)
+                        ),
+                    ],
+                    height: 10
+                )
+                .frame(maxWidth: .infinity)
+                .accessibilityHidden(true)
+            } else {
+                Text(window.hint(at: now))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let line = window.resetLine(at: now) {
+                Text(line)
+                    .font(.caption2)
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
+        }
     }
 }
 

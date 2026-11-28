@@ -7,15 +7,18 @@ final class AppModel {
     let launchAtLogin = LaunchAtLoginManager()
     let appearance = AppearancePreferenceStore()
     let grokSource = GrokSignInSourceStore()
+    let services: AIServiceSelectionStore
     let notifier: QuotaAlertNotifier
     let quotas: QuotaMonitor
     let snapshots: QuotaSnapshotPublisher
     let updates = AppUpdateChecker()
 
     init() {
+        let services = AIServiceSelectionStore(autoDetect: AIServiceDetection.detectSignedInServices)
+        self.services = services
         let notifier = QuotaAlertNotifier()
         self.notifier = notifier
-        quotas = QuotaMonitor(notifier: notifier)
+        quotas = QuotaMonitor(notifier: notifier, services: services)
         snapshots = QuotaSnapshotPublisher(quotas: quotas)
         quotas.start()
         snapshots.start()

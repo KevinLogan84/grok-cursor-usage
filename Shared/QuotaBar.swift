@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 enum QuotaKind: String, CaseIterable, Codable, Sendable, Identifiable {
     case cursorModels
@@ -875,7 +876,8 @@ enum QuotaParsing {
     }
 
     /// Subscription reset countdown. A day or more is always "Nd Hh Mm",
-    /// including a zero hour or minute. Shorter windows match `remainingPhrase`.
+    /// including a zero hour or minute. Under a day uses the same compact form
+    /// ("3h 23m") so 5-hour windows stay on one line.
     static func subscriptionRemainingPhrase(until end: Date, now: Date) -> String {
         let seconds = end.timeIntervalSince(now)
         guard seconds > 0 else { return "" }
@@ -886,7 +888,12 @@ enum QuotaParsing {
             let minutes = totalMinutes % 60
             return "\(days)d \(hours)h \(minutes)m"
         }
-        return remainingPhrase(until: end, now: now)
+        let hours = totalMinutes / 60
+        let minutes = totalMinutes % 60
+        if hours > 0, minutes > 0 { return "\(hours)h \(minutes)m" }
+        if hours > 0 { return "\(hours)h" }
+        if minutes > 0 { return "\(minutes)m" }
+        return "under a minute"
     }
 
     /// True when every date prints as the same Chicago minute. An empty list
@@ -931,13 +938,20 @@ enum QuotaParsing {
 
     static func parseResetValue(_ value: Any?) -> Date? {
         if let text = value as? String {
-            if let iso = parseISODate(text) { return iso }
+            if let iso = parseISODate(text) { return validResetDate(iso) }
             return Double(text).flatMap(epochDate)
         }
         if let number = value as? NSNumber {
             return epochDate(number.doubleValue)
         }
         return nil
+    }
+
+    /// Anything at or before 2001 (e.g. a protobuf zero timestamp
+    /// `1970-01-01T00:00:00Z`) is an unset sentinel, not a real reset date.
+    static func validResetDate(_ date: Date?) -> Date? {
+        guard let date, date.timeIntervalSince1970 > 1_000_000_000 else { return nil }
+        return date
     }
 
     /// Epoch milliseconds or seconds; anything before 2001 is not a reset date.
@@ -1285,5 +1299,1096 @@ enum QuotaBurnEvaluator {
             }
             return Decision(shouldNotify: false, startUsed: start, notifiedSteps: notifiedSteps)
         }
+    }
+}
+
+// MARK: - Dynamic AI Service Catalog & Preferences
+
+/// Popular AI subscriptions supported by AI Usage Meter.
+/// Users enable only the services they actually use; disabled services are not
+/// polled and do not appear in the Usage tab or iPhone viewer.
+enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable {
+    case grok
+    case cursor
+    case claude
+    case gemini
+    case openai
+    case copilot
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .grok: "Grok"
+        case .cursor: "Cursor"
+        case .claude: "Claude"
+        case .gemini: "Google Gemini"
+        case .openai: "ChatGPT / Codex"
+        case .copilot: "GitHub Copilot"
+        }
+    }
+
+    /// 3-letter badge for the menu bar status item.
+    var shortBadge: String {
+        switch self {
+        case .grok: "GRK"
+        case .cursor: "CUR"
+        case .claude: "CLD"
+        case .gemini: "GEM"
+        case .openai: "GPT"
+        case .copilot: "COP"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .grok: "sparkles"
+        case .cursor: "chevron.left.forwardslash.chevron.right"
+        case .claude: "bubble.left.and.text.bubble.right"
+        case .gemini: "diamond"
+        case .openai: "cpu"
+        case .copilot: "hammer"
+        }
+    }
+
+    var tagline: String {
+        switch self {
+        case .grok: "Weekly quota via grok CLI or Grok.app"
+        case .cursor: "Auto, API, and Grok Bot via Cursor.app"
+        case .claude: "5-hour and weekly limits via Claude.app or Claude Code"
+        case .gemini: "5-hour and weekly limits via Antigravity CLI (also Claude & GPT)"
+        case .openai: "5-hour and weekly limits via Codex CLI"
+        case .copilot: "Monthly premium requests via GitHub CLI"
+        }
+    }
+
+    var connectSummary: String {
+        switch self {
+        case .grok:
+            "Sign in with the grok CLI (`grok login`) in Terminal, or switch Grok Sign-In to CLI + Grok.app in Settings."
+        case .cursor:
+            "Open Cursor on this Mac and sign in. Allow the one-time macOS Keychain prompt if Cursor uses Safe Storage."
+        case .claude:
+            "Sign in to Claude.app (and allow the one-time “Claude Safe Storage” Keychain prompt), or sign in with Claude Code CLI (`claude`)."
+        case .gemini:
+            "Install Antigravity (`agy`) and sign in to your Google account. Shows Google Gemini and Claude & GPT limits when available."
+        case .openai:
+            "Install the OpenAI Codex CLI and run `codex login` in Terminal. Reads `~/.codex/auth.json` locally."
+        case .copilot:
+            "Install GitHub CLI (`gh`) and run `gh auth login`, or sign in to GitHub Copilot in VS Code."
+        }
+    }
+
+    /// Suggested Terminal command to sign in, when applicable.
+    var terminalCommand: String? {
+        switch self {
+        case .grok: "grok login"
+        case .cursor: nil
+        case .claude: "claude"
+        case .gemini: "agy"
+        case .openai: "codex login"
+        case .copilot: "gh auth login"
+        }
+    }
+
+    /// Standard macOS app bundle locations to check or open.
+    var appPaths: [String] {
+        switch self {
+        case .grok:
+            ["/Applications/Grok.app"]
+        case .cursor:
+            ["/Applications/Cursor.app"]
+        case .claude:
+            ["/Applications/Claude.app"]
+        case .gemini:
+            ["/Applications/Antigravity.app", "/Applications/Gemini.app"]
+        case .openai:
+            ["/Applications/ChatGPT.app"]
+        case .copilot:
+            ["/Applications/Visual Studio Code.app"]
+        }
+    }
+
+    var installURL: URL {
+        switch self {
+        case .grok:
+            URL(string: "https://grok.com")!
+        case .cursor:
+            URL(string: "https://cursor.com/downloads")!
+        case .claude:
+            URL(string: "https://claude.ai/download")!
+        case .gemini:
+            URL(string: "https://antigravity.google")!
+        case .openai:
+            URL(string: "https://github.com/openai/codex")!
+        case .copilot:
+            URL(string: "https://cli.github.com")!
+        }
+    }
+
+    var installButtonTitle: String {
+        switch self {
+        case .grok: "Get Grok"
+        case .cursor: "Download Cursor"
+        case .claude: "Download Claude"
+        case .gemini: "Get Antigravity"
+        case .openai: "Get Codex CLI"
+        case .copilot: "Get GitHub CLI"
+        }
+    }
+}
+
+/// Persists which AI services the user wants to track.
+/// On first launch (when nothing is stored yet), auto-enables any services
+/// already signed in on this Mac so the menu starts clean and relevant.
+@MainActor
+@Observable
+final class AIServiceSelectionStore {
+    static let storageKey = "com.grokcursorusage.enabledServices.v1"
+
+    private(set) var enabledServices: Set<AIService>
+    private let defaults: UserDefaults
+
+    /// Ordered list of enabled services following `AIService.allCases`.
+    var orderedEnabled: [AIService] {
+        AIService.allCases.filter { enabledServices.contains($0) }
+    }
+
+    init(
+        defaults: UserDefaults = .standard,
+        autoDetect: () -> Set<AIService> = { [] }
+    ) {
+        self.defaults = defaults
+        if let rawList = defaults.stringArray(forKey: Self.storageKey) {
+            let decoded = Set(rawList.compactMap(AIService.init(rawValue:)))
+            enabledServices = decoded
+        } else {
+            let detected = autoDetect()
+            enabledServices = detected
+            if !detected.isEmpty {
+                Self.save(detected, to: defaults)
+            }
+        }
+    }
+
+    func isEnabled(_ service: AIService) -> Bool {
+        enabledServices.contains(service)
+    }
+
+    func setEnabled(_ service: AIService, _ enabled: Bool) {
+        var next = enabledServices
+        if enabled {
+            next.insert(service)
+        } else {
+            next.remove(service)
+        }
+        guard next != enabledServices || defaults.object(forKey: Self.storageKey) == nil else {
+            return
+        }
+        enabledServices = next
+        Self.save(next, to: defaults)
+    }
+
+    func toggle(_ service: AIService) {
+        setEnabled(service, !isEnabled(service))
+    }
+
+    private static func save(_ services: Set<AIService>, to defaults: UserDefaults) {
+        let ordered = AIService.allCases.filter { services.contains($0) }.map(\.rawValue)
+        defaults.set(ordered, forKey: storageKey)
+    }
+}
+
+// MARK: - Multi-Window Subscription Models (Claude, Gemini, OpenAI, Copilot)
+
+/// Common interface for multi-window subscription cards (Claude, Google Gemini,
+/// Claude & GPT, ChatGPT / Codex, GitHub Copilot).
+protocol PlanWindowReading: Equatable, Identifiable, Sendable where ID == String {
+    var id: String { get }
+    var title: String { get }
+    var isReady: Bool { get }
+    var isLoading: Bool { get }
+    var displayedPercent: Int { get }
+    var usedText: String { get }
+    var fillFraction: Double { get }
+    func hasReset(at now: Date) -> Bool
+    func isCurrent(at now: Date) -> Bool
+    func hint(at now: Date) -> String
+    func pace(at now: Date) -> QuotaPace?
+    func resetLine(at now: Date) -> String?
+}
+
+enum GrokUltraCopy {
+    static let cardTitle = "Grok Ultra"
+}
+
+/// One Claude plan window from `GET /api/oauth/usage`.
+struct ClaudeWindowReading: Codable, Equatable, Sendable, Identifiable, PlanWindowReading {
+    var id: String
+    var title: String
+    var usedPercent: Double?
+    var pace: QuotaPace?
+    var reset: Date?
+    var periodStart: Date?
+    var unavailableMessage: String?
+
+    var isReady: Bool { unavailableMessage == nil && usedPercent != nil }
+
+    var isLoading: Bool { unavailableMessage == QuotaBar.loadingMessage }
+
+    private var validReset: Date? {
+        QuotaParsing.validResetDate(reset)
+    }
+
+    func hasReset(at now: Date) -> Bool {
+        guard isReady, let reset = validReset else { return false }
+        return reset <= now
+    }
+
+    func isCurrent(at now: Date) -> Bool {
+        isReady && !hasReset(at: now)
+    }
+
+    func hint(at now: Date) -> String {
+        if hasReset(at: now) { return ClaudeUsageCopy.windowReset }
+        return unavailableMessage ?? ClaudeUsageCopy.unreadable
+    }
+
+    var displayedPercent: Int {
+        Int((usedPercent ?? 0).rounded())
+    }
+
+    var usedText: String {
+        guard isReady else { return "—" }
+        return "\(displayedPercent)% used"
+    }
+
+    var fillFraction: Double {
+        guard isReady, let usedPercent else { return 0 }
+        return min(1, max(0, usedPercent) / 100)
+    }
+
+    func pace(at now: Date) -> QuotaPace? {
+        guard isCurrent(at: now), let usedPercent, let reset = validReset else { return nil }
+        return QuotaParsing.pace(usedPercent: usedPercent, start: periodStart, end: reset, now: now)
+    }
+
+    func resetLine(at now: Date) -> String? {
+        guard isCurrent(at: now), let reset = validReset else { return nil }
+        return QuotaParsing.subscriptionResetLine(reset: reset, now: now)
+    }
+}
+
+enum ClaudeUsageCopy {
+    static let cardTitle = "Claude Pro"
+    static let windowReset = "Window reset. New usage shows after the next refresh."
+    static let keychainWaiting = "Waiting for Keychain access to “Claude Safe Storage”"
+
+    static func planTitle(from raw: String?) -> String? {
+        guard let value = raw?.lowercased(), !value.isEmpty else { return nil }
+        if value.contains("max") { return "Claude Max" }
+        if value.contains("enterprise") { return "Claude Enterprise" }
+        if value.contains("team") { return "Claude Team" }
+        if value.contains("pro") { return "Claude Pro" }
+        return nil
+    }
+
+    static let fiveHourTitle = "5-hour"
+    static let weeklyTitle = "Weekly"
+    static let fiveHourMissing = "No 5-hour window from Claude"
+    static let weeklyMissing = "No weekly window from Claude"
+    static let signIn = "Open Claude once or sign in to Claude Code so this Mac can read usage"
+    static let keychainDenied = "Allow Keychain access to read Claude usage"
+    static let keychainMissing = "Claude's Keychain item was not found. Open Claude, then Refresh."
+    static let locked = "Claude's saved sign-in could not be unlocked."
+    static let unreachable = "Couldn't reach Claude usage"
+    static let expired = "Claude sign-in expired — open Claude to refresh"
+    static let unreadable = "Claude usage didn't include a window"
+}
+
+enum ClaudeUsageParsing {
+    static let fiveHourDuration: TimeInterval = 5 * 60 * 60
+    static let weeklyDuration: TimeInterval = 7 * 24 * 60 * 60
+
+    static func loadingWindows() -> [ClaudeWindowReading] {
+        [
+            placeholder(id: "five_hour", title: ClaudeUsageCopy.fiveHourTitle, message: QuotaBar.loadingMessage),
+            placeholder(id: "seven_day", title: ClaudeUsageCopy.weeklyTitle, message: QuotaBar.loadingMessage),
+        ]
+    }
+
+    static func unavailableWindows(_ message: String) -> [ClaudeWindowReading] {
+        [
+            placeholder(id: "five_hour", title: ClaudeUsageCopy.fiveHourTitle, message: message),
+            placeholder(id: "seven_day", title: ClaudeUsageCopy.weeklyTitle, message: message),
+        ]
+    }
+
+    static func windows(from data: Data, now: Date = .now) -> [ClaudeWindowReading] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return unavailableWindows(ClaudeUsageCopy.unreadable)
+        }
+        let weeklyStarted = weeklyWindowStart(in: root)
+        return [
+            window(
+                id: "five_hour",
+                title: ClaudeUsageCopy.fiveHourTitle,
+                missing: ClaudeUsageCopy.fiveHourMissing,
+                duration: fiveHourDuration,
+                object: root["five_hour"],
+                explicitStart: nil,
+                now: now
+            ),
+            window(
+                id: "seven_day",
+                title: ClaudeUsageCopy.weeklyTitle,
+                missing: ClaudeUsageCopy.weeklyMissing,
+                duration: weeklyDuration,
+                object: root["seven_day"],
+                explicitStart: weeklyStarted,
+                now: now
+            ),
+        ]
+    }
+
+    private static func placeholder(id: String, title: String, message: String) -> ClaudeWindowReading {
+        ClaudeWindowReading(
+            id: id,
+            title: title,
+            usedPercent: nil,
+            pace: nil,
+            reset: nil,
+            periodStart: nil,
+            unavailableMessage: message
+        )
+    }
+
+    private static func weeklyWindowStart(in root: [String: Any]) -> Date? {
+        guard let breakdown = root["seven_day_breakdown"] as? [String: Any] else { return nil }
+        return QuotaParsing.parseISODate(breakdown["window_started_at"] as? String)
+    }
+
+    private static func window(
+        id: String,
+        title: String,
+        missing: String,
+        duration: TimeInterval,
+        object: Any?,
+        explicitStart: Date?,
+        now: Date
+    ) -> ClaudeWindowReading {
+        guard let row = object as? [String: Any] else {
+            return placeholder(id: id, title: title, message: missing)
+        }
+        guard let utilization = QuotaParsing.number(from: row["utilization"]), utilization.isFinite else {
+            return placeholder(id: id, title: title, message: missing)
+        }
+        let shown = Double(Int(utilization.rounded(.down)))
+        let reset = QuotaParsing.validResetDate(
+            QuotaParsing.parseISODate(row["resets_at"] as? String)
+                ?? QuotaParsing.parseResetValue(row["resets_at"])
+        )
+        let start = explicitStart ?? reset?.addingTimeInterval(-duration)
+        return ClaudeWindowReading(
+            id: id,
+            title: title,
+            usedPercent: shown,
+            pace: QuotaParsing.pace(usedPercent: shown, start: start, end: reset, now: now),
+            reset: reset,
+            periodStart: start,
+            unavailableMessage: nil
+        )
+    }
+}
+
+/// One Google Gemini / Antigravity plan window from `agy -p /usage --output-format json`.
+struct GeminiWindowReading: Codable, Equatable, Sendable, Identifiable, PlanWindowReading {
+    var id: String
+    var title: String
+    var usedPercent: Double?
+    var pace: QuotaPace?
+    var reset: Date?
+    var periodStart: Date?
+    var unavailableMessage: String?
+
+    var isReady: Bool { unavailableMessage == nil && usedPercent != nil }
+
+    var isLoading: Bool { unavailableMessage == QuotaBar.loadingMessage }
+
+    private var validReset: Date? {
+        QuotaParsing.validResetDate(reset)
+    }
+
+    func hasReset(at now: Date) -> Bool {
+        guard isReady, let reset = validReset else { return false }
+        return reset <= now
+    }
+
+    func isCurrent(at now: Date) -> Bool {
+        isReady && !hasReset(at: now)
+    }
+
+    func hint(at now: Date) -> String {
+        if hasReset(at: now) { return GeminiUsageCopy.windowReset }
+        return unavailableMessage ?? GeminiUsageCopy.unreadable
+    }
+
+    var displayedPercent: Int {
+        Int((usedPercent ?? 0).rounded())
+    }
+
+    var usedText: String {
+        guard isReady else { return "—" }
+        return "\(displayedPercent)% used"
+    }
+
+    var fillFraction: Double {
+        guard isReady, let usedPercent else { return 0 }
+        return min(1, max(0, usedPercent) / 100)
+    }
+
+    func pace(at now: Date) -> QuotaPace? {
+        guard isCurrent(at: now), let usedPercent else { return nil }
+        guard let reset = validReset else {
+            return displayedPercent == 0 ? .onPace : nil
+        }
+        return QuotaParsing.pace(usedPercent: usedPercent, start: periodStart, end: reset, now: now)
+    }
+
+    func resetLine(at now: Date) -> String? {
+        guard isCurrent(at: now) else { return nil }
+        if let reset = validReset {
+            return QuotaParsing.subscriptionResetLine(reset: reset, now: now)
+        }
+        return displayedPercent == 0 ? GeminiUsageCopy.resetsAfterFirstUse : nil
+    }
+}
+
+enum GeminiUsageCopy {
+    static let cardTitle = "Google Gemini"
+    static let claudeGPTCardTitle = "Claude & GPT"
+    static let fiveHourTitle = "5-hour"
+    static let weeklyTitle = "Weekly"
+    static let resetsAfterFirstUse = "Resets after first use"
+    static let windowReset = "Window reset. New usage shows after the next refresh."
+    static let fiveHourMissing = "No 5-hour window from Google Gemini"
+    static let weeklyMissing = "No weekly window from Google Gemini"
+    static let claudeGPTFiveHourMissing = "No 5-hour window for Claude & GPT"
+    static let claudeGPTWeeklyMissing = "No weekly window for Claude & GPT"
+    static let cliNotInstalled = "Install Antigravity CLI (agy) to read Google Gemini usage"
+    static let signIn = "Open Antigravity or run agy to sign in"
+    static let apiKeyMode = "Account quota isn't available when using GEMINI_API_KEY"
+    static let unreachable = "Couldn't reach Google Gemini usage"
+    static let unreadable = "Google Gemini usage didn't include a window"
+}
+
+struct PlanCardSection: Equatable, Identifiable, Sendable {
+    var id: String
+    var title: String
+    var windows: [GeminiWindowReading]
+}
+
+enum GeminiUsageParsing {
+    static let fiveHourDuration: TimeInterval = 5 * 60 * 60
+    static let weeklyDuration: TimeInterval = 7 * 24 * 60 * 60
+
+    static func loadingWindows() -> [GeminiWindowReading] {
+        [
+            placeholder(id: "gemini-5h", title: GeminiUsageCopy.fiveHourTitle, message: QuotaBar.loadingMessage),
+            placeholder(id: "gemini-weekly", title: GeminiUsageCopy.weeklyTitle, message: QuotaBar.loadingMessage),
+        ]
+    }
+
+    static func unavailableWindows(_ message: String) -> [GeminiWindowReading] {
+        [
+            placeholder(id: "gemini-5h", title: GeminiUsageCopy.fiveHourTitle, message: message),
+            placeholder(id: "gemini-weekly", title: GeminiUsageCopy.weeklyTitle, message: message),
+        ]
+    }
+
+    static func cardSections(from windows: [GeminiWindowReading]) -> [PlanCardSection] {
+        guard !windows.isEmpty else { return [] }
+        let gemini = windows
+            .filter { !$0.id.hasPrefix("gemini-3p-") }
+            .map(normalizedWindowTitle)
+        let claudeGPT = windows
+            .filter { $0.id.hasPrefix("gemini-3p-") }
+            .map(normalizedWindowTitle)
+        var sections: [PlanCardSection] = []
+        if !gemini.isEmpty {
+            sections.append(PlanCardSection(
+                id: "google-gemini",
+                title: GeminiUsageCopy.cardTitle,
+                windows: gemini
+            ))
+        }
+        if !claudeGPT.isEmpty {
+            sections.append(PlanCardSection(
+                id: "claude-gpt",
+                title: GeminiUsageCopy.claudeGPTCardTitle,
+                windows: claudeGPT
+            ))
+        }
+        return sections
+    }
+
+    private static func normalizedWindowTitle(_ reading: GeminiWindowReading) -> GeminiWindowReading {
+        var copy = reading
+        if copy.id.hasSuffix("-5h") {
+            copy.title = GeminiUsageCopy.fiveHourTitle
+        } else if copy.id.hasSuffix("-weekly") {
+            copy.title = GeminiUsageCopy.weeklyTitle
+        }
+        return copy
+    }
+
+    static func windows(from data: Data, now: Date = .now) -> [GeminiWindowReading] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let groups = extractGroups(from: root)
+        else {
+            return unavailableWindows(GeminiUsageCopy.unreadable)
+        }
+        guard let geminiGroup = selectGeminiGroup(in: groups),
+              let buckets = geminiGroup["buckets"] as? [[String: Any]],
+              !buckets.isEmpty
+        else {
+            return unavailableWindows(GeminiUsageCopy.unreadable)
+        }
+        let claudeGPTBuckets = selectClaudeGPTGroup(in: groups)?["buckets"] as? [[String: Any]]
+
+        let fiveHourBucket = buckets.first { bucketKind(of: $0) == .fiveHour }
+        let weeklyBucket = buckets.first { bucketKind(of: $0) == .weekly }
+        var readings: [GeminiWindowReading] = [
+            window(
+                id: "gemini-5h",
+                title: GeminiUsageCopy.fiveHourTitle,
+                missing: GeminiUsageCopy.fiveHourMissing,
+                duration: fiveHourDuration,
+                bucket: fiveHourBucket,
+                now: now
+            ),
+            window(
+                id: "gemini-weekly",
+                title: GeminiUsageCopy.weeklyTitle,
+                missing: GeminiUsageCopy.weeklyMissing,
+                duration: weeklyDuration,
+                bucket: weeklyBucket,
+                now: now
+            ),
+        ]
+        if let claudeGPTBuckets, !claudeGPTBuckets.isEmpty {
+            let thirdPartyFiveHour = claudeGPTBuckets.first { bucketKind(of: $0) == .fiveHour }
+            let thirdPartyWeekly = claudeGPTBuckets.first { bucketKind(of: $0) == .weekly }
+            readings.append(
+                window(
+                    id: "gemini-3p-5h",
+                    title: GeminiUsageCopy.fiveHourTitle,
+                    missing: GeminiUsageCopy.claudeGPTFiveHourMissing,
+                    duration: fiveHourDuration,
+                    bucket: thirdPartyFiveHour,
+                    now: now
+                )
+            )
+            readings.append(
+                window(
+                    id: "gemini-3p-weekly",
+                    title: GeminiUsageCopy.weeklyTitle,
+                    missing: GeminiUsageCopy.claudeGPTWeeklyMissing,
+                    duration: weeklyDuration,
+                    bucket: thirdPartyWeekly,
+                    now: now
+                )
+            )
+        }
+        return readings
+    }
+
+    private enum BucketKind {
+        case fiveHour
+        case weekly
+        case other
+    }
+
+    private static func extractGroups(from root: [String: Any]) -> [[String: Any]]? {
+        if let status = root["status"] as? String, status.uppercased() != "SUCCESS" {
+            return nil
+        }
+        if let command = root["command"] as? [String: Any] {
+            if let name = command["name"] as? String, name.lowercased() != "usage" {
+                return nil
+            }
+            if let data = command["data"] as? [String: Any],
+               let groups = data["groups"] as? [[String: Any]] {
+                return groups
+            }
+            return nil
+        }
+        if let response = root["response"] as? [String: Any],
+           let groups = response["groups"] as? [[String: Any]] {
+            return groups
+        }
+        if let summary = root["summary"] as? [String: Any],
+           let groups = summary["groups"] as? [[String: Any]] {
+            return groups
+        }
+        return root["groups"] as? [[String: Any]]
+    }
+
+    private static func selectGeminiGroup(in groups: [[String: Any]]) -> [String: Any]? {
+        let geminiGroups = groups.filter { group in
+            groupName(group).lowercased().contains("gemini")
+        }
+        if let primary = geminiGroups.first(where: { !groupName($0).contains(where: \.isNumber) }) {
+            return primary
+        }
+        return geminiGroups.first
+    }
+
+    private static func selectClaudeGPTGroup(in groups: [[String: Any]]) -> [String: Any]? {
+        groups.first { group in
+            let name = groupName(group).lowercased()
+            return name.contains("claude") || name.contains("gpt")
+        }
+    }
+
+    private static func groupName(_ group: [String: Any]) -> String {
+        ((group["name"] as? String)
+            ?? (group["displayName"] as? String)
+            ?? (group["display_name"] as? String)
+            ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func bucketKind(of bucket: [String: Any]) -> BucketKind {
+        if let explicit = (bucket["window"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !explicit.isEmpty {
+            switch explicit {
+            case "5h", "5-hour", "five_hour", "five-hour", "session":
+                return .fiveHour
+            case "weekly", "7d", "seven_day", "seven-day", "week":
+                return .weekly
+            default:
+                break
+            }
+        }
+        let id = ((bucket["id"] as? String)
+            ?? (bucket["bucket_id"] as? String)
+            ?? (bucket["bucketId"] as? String)
+            ?? "").lowercased()
+        let name = ((bucket["name"] as? String)
+            ?? (bucket["displayName"] as? String)
+            ?? (bucket["display_name"] as? String)
+            ?? "").lowercased()
+        if id.contains("5h") || id.contains("five_hour") || id.contains("five-hour") || id.contains("session")
+            || name.contains("5-hour") || name.contains("five hour") || name.contains("5 hour") {
+            return .fiveHour
+        }
+        if id.contains("weekly") || id.contains("7d") || name.contains("weekly") {
+            return .weekly
+        }
+        return .other
+    }
+
+    private static func remainingFraction(in bucket: [String: Any]) -> Double? {
+        if let direct = QuotaParsing.firstNumber(bucket, keys: ["remaining_fraction", "remainingFraction"]),
+           direct.isFinite {
+            return direct
+        }
+        if let nested = bucket["remaining"] as? [String: Any] {
+            if let value = QuotaParsing.firstNumber(nested, keys: ["remaining_fraction", "remainingFraction"]),
+               value.isFinite {
+                return value
+            }
+            if let oneof = nested["case"] as? String,
+               oneof == "remainingFraction" || oneof == "remaining_fraction",
+               let value = QuotaParsing.number(from: nested["value"]),
+               value.isFinite {
+                return value
+            }
+        }
+        if let exhausted = boolValue(bucket["is_exhausted"]) ?? boolValue(bucket["isExhausted"]), exhausted {
+            return 0
+        }
+        return nil
+    }
+
+    private static func boolValue(_ value: Any?) -> Bool? {
+        if let flag = value as? Bool { return flag }
+        if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return number.boolValue
+        }
+        return nil
+    }
+
+    private static func placeholder(id: String, title: String, message: String) -> GeminiWindowReading {
+        GeminiWindowReading(
+            id: id,
+            title: title,
+            usedPercent: nil,
+            pace: nil,
+            reset: nil,
+            periodStart: nil,
+            unavailableMessage: message
+        )
+    }
+
+    private static func window(
+        id: String,
+        title: String,
+        missing: String,
+        duration: TimeInterval,
+        bucket: [String: Any]?,
+        now: Date
+    ) -> GeminiWindowReading {
+        guard let bucket else {
+            return placeholder(id: id, title: title, message: missing)
+        }
+        if boolValue(bucket["disabled"]) == true {
+            return placeholder(id: id, title: title, message: missing)
+        }
+        guard let remaining = remainingFraction(in: bucket) else {
+            return placeholder(id: id, title: title, message: missing)
+        }
+        let clampedRemaining = min(1, max(0, remaining))
+        let rawUsed = min(100, max(0, (1 - clampedRemaining) * 100))
+        let shown = Double(min(100, max(0, Int((rawUsed + 1e-9).rounded(.down)))))
+        let reset = QuotaParsing.validResetDate(
+            QuotaParsing.parseISODate(bucket["reset_time"] as? String)
+                ?? QuotaParsing.parseISODate(bucket["resetTime"] as? String)
+                ?? QuotaParsing.parseResetValue(bucket["reset_time"] ?? bucket["resetTime"] ?? bucket["resets_at"])
+        )
+        let start = reset?.addingTimeInterval(-duration)
+        let computedPace: QuotaPace? = if let reset {
+            QuotaParsing.pace(usedPercent: shown, start: start, end: reset, now: now)
+        } else {
+            shown == 0 ? .onPace : nil
+        }
+        return GeminiWindowReading(
+            id: id,
+            title: title,
+            usedPercent: shown,
+            pace: computedPace,
+            reset: reset,
+            periodStart: start,
+            unavailableMessage: nil
+        )
+    }
+}
+
+/// Generic multi-window reading for additional AI services (ChatGPT / Codex, GitHub Copilot).
+struct ServiceWindowReading: Codable, Equatable, Sendable, Identifiable, PlanWindowReading {
+    var id: String
+    var title: String
+    var usedPercent: Double?
+    var pace: QuotaPace?
+    var reset: Date?
+    var periodStart: Date?
+    var unavailableMessage: String?
+
+    var isReady: Bool { unavailableMessage == nil && usedPercent != nil }
+
+    var isLoading: Bool { unavailableMessage == QuotaBar.loadingMessage }
+
+    private var validReset: Date? {
+        QuotaParsing.validResetDate(reset)
+    }
+
+    func hasReset(at now: Date) -> Bool {
+        guard isReady, let reset = validReset else { return false }
+        return reset <= now
+    }
+
+    func isCurrent(at now: Date) -> Bool {
+        isReady && !hasReset(at: now)
+    }
+
+    func hint(at now: Date) -> String {
+        if hasReset(at: now) { return "Window reset. New usage shows after the next refresh." }
+        return unavailableMessage ?? "Usage unavailable"
+    }
+
+    var displayedPercent: Int {
+        Int((usedPercent ?? 0).rounded())
+    }
+
+    var usedText: String {
+        guard isReady else { return "—" }
+        return "\(displayedPercent)% used"
+    }
+
+    var fillFraction: Double {
+        guard isReady, let usedPercent else { return 0 }
+        return min(1, max(0, usedPercent) / 100)
+    }
+
+    func pace(at now: Date) -> QuotaPace? {
+        guard isCurrent(at: now), let usedPercent else { return nil }
+        guard let reset = validReset else {
+            return displayedPercent == 0 ? .onPace : nil
+        }
+        return QuotaParsing.pace(usedPercent: usedPercent, start: periodStart, end: reset, now: now)
+    }
+
+    func resetLine(at now: Date) -> String? {
+        guard isCurrent(at: now) else { return nil }
+        if let reset = validReset {
+            return QuotaParsing.subscriptionResetLine(reset: reset, now: now)
+        }
+        return nil
+    }
+}
+
+enum OpenAIUsageCopy {
+    static let cardTitle = "ChatGPT / Codex"
+    static let fiveHourTitle = "5-hour"
+    static let weeklyTitle = "Weekly"
+    static let signIn = "Run codex login in Terminal so this Mac can read ChatGPT usage"
+    static let expired = "Codex sign-in expired — run codex login to refresh"
+    static let unreachable = "Couldn't reach ChatGPT usage"
+    static let unreadable = "ChatGPT usage didn't include a window"
+
+    static func planTitle(from raw: String?) -> String? {
+        guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !value.isEmpty else {
+            return nil
+        }
+        if value.contains("pro") { return "ChatGPT Pro" }
+        if value.contains("plus") { return "ChatGPT Plus" }
+        if value.contains("team") { return "ChatGPT Team" }
+        if value.contains("enterprise") { return "ChatGPT Enterprise" }
+        if value.contains("edu") { return "ChatGPT Edu" }
+        if value.contains("free") { return "ChatGPT Free" }
+        return nil
+    }
+}
+
+enum OpenAIUsageParsing {
+    static let fiveHourDuration: TimeInterval = 5 * 60 * 60
+    static let weeklyDuration: TimeInterval = 7 * 24 * 60 * 60
+
+    static func loadingWindows() -> [ServiceWindowReading] {
+        [
+            placeholder(id: "openai-5h", title: OpenAIUsageCopy.fiveHourTitle, message: QuotaBar.loadingMessage),
+            placeholder(id: "openai-weekly", title: OpenAIUsageCopy.weeklyTitle, message: QuotaBar.loadingMessage),
+        ]
+    }
+
+    static func unavailableWindows(_ message: String) -> [ServiceWindowReading] {
+        [
+            placeholder(id: "openai-5h", title: OpenAIUsageCopy.fiveHourTitle, message: message),
+            placeholder(id: "openai-weekly", title: OpenAIUsageCopy.weeklyTitle, message: message),
+        ]
+    }
+
+    static func parse(from data: Data, now: Date = .now) -> (windows: [ServiceWindowReading], planTitle: String?) {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (unavailableWindows(OpenAIUsageCopy.unreadable), nil)
+        }
+        let plan = OpenAIUsageCopy.planTitle(from: root["plan_type"] as? String)
+        let rateLimit = (root["rate_limit"] as? [String: Any]) ?? root
+        let primary = rateLimit["primary_window"] as? [String: Any]
+        let secondary = rateLimit["secondary_window"] as? [String: Any]
+        guard primary != nil || secondary != nil else {
+            return (unavailableWindows(OpenAIUsageCopy.unreadable), plan)
+        }
+        var result: [ServiceWindowReading] = []
+        if let primary {
+            result.append(
+                window(
+                    id: "openai-5h",
+                    title: OpenAIUsageCopy.fiveHourTitle,
+                    defaultDuration: fiveHourDuration,
+                    object: primary,
+                    now: now
+                )
+            )
+        }
+        if let secondary {
+            result.append(
+                window(
+                    id: "openai-weekly",
+                    title: OpenAIUsageCopy.weeklyTitle,
+                    defaultDuration: weeklyDuration,
+                    object: secondary,
+                    now: now
+                )
+            )
+        }
+        return (result, plan)
+    }
+
+    private static func placeholder(id: String, title: String, message: String) -> ServiceWindowReading {
+        ServiceWindowReading(
+            id: id,
+            title: title,
+            usedPercent: nil,
+            pace: nil,
+            reset: nil,
+            periodStart: nil,
+            unavailableMessage: message
+        )
+    }
+
+    private static func window(
+        id: String,
+        title: String,
+        defaultDuration: TimeInterval,
+        object: [String: Any],
+        now: Date
+    ) -> ServiceWindowReading {
+        guard let rawPercent = QuotaParsing.firstNumber(object, keys: ["used_percent", "usedPercent"]),
+              rawPercent.isFinite
+        else {
+            return placeholder(id: id, title: title, message: OpenAIUsageCopy.unreadable)
+        }
+        let shown = Double(min(999, max(0, Int(rawPercent.rounded()))))
+        let duration = QuotaParsing.firstNumber(object, keys: ["limit_window_seconds", "limitWindowSeconds"])
+            .flatMap { $0 > 60 ? $0 : nil } ?? defaultDuration
+        var reset = QuotaParsing.validResetDate(
+            QuotaParsing.parseResetValue(object["reset_at"] ?? object["resetAt"])
+        )
+        if reset == nil, let after = QuotaParsing.firstNumber(object, keys: ["reset_after_seconds", "resetAfterSeconds"]), after > 0 {
+            reset = now.addingTimeInterval(after)
+        }
+        let start = reset?.addingTimeInterval(-duration)
+        return ServiceWindowReading(
+            id: id,
+            title: title,
+            usedPercent: shown,
+            pace: QuotaParsing.pace(usedPercent: shown, start: start, end: reset, now: now),
+            reset: reset,
+            periodStart: start,
+            unavailableMessage: nil
+        )
+    }
+}
+
+enum CopilotUsageCopy {
+    static let cardTitle = "GitHub Copilot"
+    static let monthlyTitle = "Premium requests"
+    static let signIn = "Run gh auth login in Terminal so this Mac can read Copilot usage"
+    static let expired = "GitHub sign-in expired — run gh auth login to refresh"
+    static let unreachable = "Couldn't reach GitHub Copilot usage"
+    static let unreadable = "GitHub Copilot usage didn't include a quota"
+    static let noSubscription = "No active GitHub Copilot plan on this account"
+
+    static func planTitle(from raw: String?) -> String? {
+        guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !value.isEmpty else {
+            return nil
+        }
+        if value.contains("pro_plus") || value.contains("pro+") { return "Copilot Pro+" }
+        if value.contains("pro") { return "Copilot Pro" }
+        if value.contains("business") { return "Copilot Business" }
+        if value.contains("enterprise") { return "Copilot Enterprise" }
+        if value.contains("free") { return "Copilot Free" }
+        return nil
+    }
+}
+
+enum CopilotUsageParsing {
+    static func loadingWindows() -> [ServiceWindowReading] {
+        [
+            ServiceWindowReading(
+                id: "copilot-monthly",
+                title: CopilotUsageCopy.monthlyTitle,
+                usedPercent: nil,
+                pace: nil,
+                reset: nil,
+                periodStart: nil,
+                unavailableMessage: QuotaBar.loadingMessage
+            ),
+        ]
+    }
+
+    static func unavailableWindows(_ message: String) -> [ServiceWindowReading] {
+        [
+            ServiceWindowReading(
+                id: "copilot-monthly",
+                title: CopilotUsageCopy.monthlyTitle,
+                usedPercent: nil,
+                pace: nil,
+                reset: nil,
+                periodStart: nil,
+                unavailableMessage: message
+            ),
+        ]
+    }
+
+    static func parse(from data: Data, now: Date = .now) -> (windows: [ServiceWindowReading], planTitle: String?) {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (unavailableWindows(CopilotUsageCopy.unreadable), nil)
+        }
+        let plan = CopilotUsageCopy.planTitle(
+            from: (root["copilot_plan"] as? String) ?? (root["access_type_sku"] as? String)
+        )
+        let reset = parseResetDate(root["quota_reset_date_utc"] ?? root["quota_reset_date"])
+        let start = reset.flatMap { Calendar(identifier: .gregorian).date(byAdding: .month, value: -1, to: $0) }
+
+        if let snapshots = root["quota_snapshots"] as? [String: Any] {
+            let premium = (snapshots["premium_interactions"] as? [String: Any])
+                ?? (snapshots["chat"] as? [String: Any])
+            if let premium {
+                if let unlimited = premium["unlimited"] as? Bool, unlimited {
+                    return ([
+                        ServiceWindowReading(
+                            id: "copilot-monthly",
+                            title: CopilotUsageCopy.monthlyTitle,
+                            usedPercent: 0,
+                            pace: .onPace,
+                            reset: reset,
+                            periodStart: start,
+                            unavailableMessage: nil
+                        ),
+                    ], plan)
+                }
+                if let percentRemaining = QuotaParsing.firstNumber(premium, keys: ["percent_remaining", "percentRemaining"]) {
+                    let used = min(100, max(0, 100 - percentRemaining))
+                    let shown = Double(Int(used.rounded()))
+                    return ([
+                        ServiceWindowReading(
+                            id: "copilot-monthly",
+                            title: CopilotUsageCopy.monthlyTitle,
+                            usedPercent: shown,
+                            pace: QuotaParsing.pace(usedPercent: shown, start: start, end: reset, now: now),
+                            reset: reset,
+                            periodStart: start,
+                            unavailableMessage: nil
+                        ),
+                    ], plan)
+                }
+                if let entitlement = QuotaParsing.number(from: premium["entitlement"]),
+                   let remaining = QuotaParsing.number(from: premium["remaining"]),
+                   entitlement > 0 {
+                    let used = min(100, max(0, ((entitlement - remaining) / entitlement) * 100))
+                    let shown = Double(Int(used.rounded()))
+                    return ([
+                        ServiceWindowReading(
+                            id: "copilot-monthly",
+                            title: CopilotUsageCopy.monthlyTitle,
+                            usedPercent: shown,
+                            pace: QuotaParsing.pace(usedPercent: shown, start: start, end: reset, now: now),
+                            reset: reset,
+                            periodStart: start,
+                            unavailableMessage: nil
+                        ),
+                    ], plan)
+                }
+            }
+        }
+        return (unavailableWindows(CopilotUsageCopy.unreadable), plan)
+    }
+
+    private static func parseResetDate(_ value: Any?) -> Date? {
+        if let parsed = QuotaParsing.parseResetValue(value) {
+            return parsed
+        }
+        if let text = value as? String {
+            let formatter = DateFormatter()
+            formatter.calendar = Calendar(identifier: .gregorian)
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "yyyy-MM-dd"
+            return QuotaParsing.validResetDate(formatter.date(from: text))
+        }
+        return nil
     }
 }

@@ -169,14 +169,14 @@ struct AppUpdateTests {
     }
 
     @Test
-    func marketingVersionIs1_5() {
+    func marketingVersionIs2_0() {
         let version = AppUpdate.marketingVersion()
         if version == "0" || version == "$(MARKETING_VERSION)" {
             // SwiftPM has no Xcode marketing-version substitution. The app
-            // target still sets MARKETING_VERSION to 1.5.
+            // target still sets MARKETING_VERSION to 2.0.
             return
         }
-        #expect(version == "1.5")
+        #expect(version == "2.0")
     }
 }
 

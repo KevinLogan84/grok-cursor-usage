@@ -2390,3 +2390,871 @@ enum GrokQuotaClient {
         return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 }
+
+// MARK: - Claude Client (Claude.app + Claude Code CLI)
+
+enum ClaudeUsageFetch: Sendable {
+    case payload(Data, plan: String? = nil)
+    case unavailable(String)
+}
+
+enum ClaudeTokenLookup: Equatable, Sendable {
+    case token(String, plan: String?)
+    case expired
+    case missing
+}
+
+enum ClaudeQuotaClient {
+    static let usageURL = URL(string: "https://api.anthropic.com/api/oauth/usage")!
+    static let betaHeader = "oauth-2025-04-20"
+    static let claudeCodeScope = "user:sessions:claude_code"
+
+    static func allowKeychainPrompt() async {
+        await ClaudeSafeStorageSecrets.shared.allowPromptAgain()
+    }
+
+    static func hasLocalSession(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        if tokenCache(at: defaultConfigURL(userHome: userHome)) != nil {
+            return true
+        }
+        return claudeCodeCLIToken(userHome: userHome) != nil
+    }
+
+    static func fetchUsage(
+        configURL: URL? = nil,
+        now: Date = .now,
+        secrets: ClaudeSafeStorageSecrets = .shared,
+        perform: (@Sendable (String) async -> (Data, Int)?)? = nil
+    ) async -> ClaudeUsageFetch {
+        let url = configURL ?? Self.defaultConfigURL()
+        if let encoded = tokenCache(at: url) {
+            let password = await secrets.password {
+                await MainActor.run { copyPassword() }
+            }
+            switch password {
+            case .denied:
+                if let cli = claudeCodeCLIToken(), case .token(let value, let named) = cli {
+                    return await execute(token: value, plan: named, perform: perform)
+                }
+                return .unavailable(ClaudeUsageCopy.keychainDenied)
+            case .notFound:
+                if let cli = claudeCodeCLIToken(), case .token(let value, let named) = cli {
+                    return await execute(token: value, plan: named, perform: perform)
+                }
+                return .unavailable(ClaudeUsageCopy.keychainMissing)
+            case .password(let secret):
+                guard let plain = decryptTokenCache(encoded, password: secret) else {
+                    if let cli = claudeCodeCLIToken(), case .token(let value, let named) = cli {
+                        return await execute(token: value, plan: named, perform: perform)
+                    }
+                    return .unavailable(ClaudeUsageCopy.locked)
+                }
+                switch claudeCodeToken(in: plain, now: now) {
+                case .token(let value, let named):
+                    return await execute(token: value, plan: named, perform: perform)
+                case .expired:
+                    if let cli = claudeCodeCLIToken(now: now), case .token(let value, let named) = cli {
+                        return await execute(token: value, plan: named, perform: perform)
+                    }
+                    return .unavailable(ClaudeUsageCopy.expired)
+                case .missing:
+                    break
+                }
+            }
+        }
+        if let cli = claudeCodeCLIToken(now: now) {
+            switch cli {
+            case .token(let value, let named):
+                return await execute(token: value, plan: named, perform: perform)
+            case .expired:
+                return .unavailable(ClaudeUsageCopy.expired)
+            case .missing:
+                break
+            }
+        }
+        return .unavailable(ClaudeUsageCopy.signIn)
+    }
+
+    private static func execute(
+        token: String,
+        plan: String?,
+        perform: (@Sendable (String) async -> (Data, Int)?)?
+    ) async -> ClaudeUsageFetch {
+        if let perform {
+            guard let (data, status) = await perform(token) else {
+                return .unavailable(ClaudeUsageCopy.unreachable)
+            }
+            return outcome(data: data, status: status, plan: plan)
+        }
+        return await requestUsage(token: token, plan: plan)
+    }
+
+    static func timedOutMessage(secrets: ClaudeSafeStorageSecrets = .shared) async -> String {
+        await secrets.isPrompting ? ClaudeUsageCopy.keychainWaiting : ClaudeUsageCopy.unreachable
+    }
+
+    static func defaultConfigURL(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        userHome.appendingPathComponent("Library/Application Support/Claude/config.json")
+    }
+
+    static func claudeCodeCredentialsURL(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        userHome.appendingPathComponent(".claude/.credentials.json")
+    }
+
+    static func claudeCodeCLIToken(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser,
+        now: Date = .now
+    ) -> ClaudeTokenLookup? {
+        let url = claudeCodeCredentialsURL(userHome: userHome)
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let oauth = root["claudeAiOauth"] as? [String: Any],
+              let token = oauth["accessToken"] as? String,
+              !token.isEmpty
+        else { return nil }
+        if let expires = QuotaParsing.number(from: oauth["expiresAt"]),
+           expires > 1_000_000_000_000,
+           Date(timeIntervalSince1970: expires / 1000) <= now {
+            return .expired
+        }
+        let plan = planKeys.lazy
+            .compactMap { ClaudeUsageCopy.planTitle(from: oauth[$0] as? String) }
+            .first
+        return .token(token, plan: plan)
+    }
+
+    static func tokenCache(at url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let encoded = root["oauth:tokenCacheV2"] as? String,
+              !encoded.isEmpty
+        else { return nil }
+        return encoded
+    }
+
+    static func decryptTokenCache(_ encoded: String, password: Data) -> Data? {
+        guard let blob = Data(base64Encoded: encoded) else { return nil }
+        return CursorSafeStorage.decrypt(ciphertext: blob, password: password)
+    }
+
+    static let planKeys = ["subscriptionType", "subscription_type", "planType", "plan"]
+
+    static func claudeCodeToken(in plain: Data, now: Date) -> ClaudeTokenLookup {
+        guard let root = try? JSONSerialization.jsonObject(with: plain) as? [String: Any] else {
+            return .missing
+        }
+        let keys = root.keys.filter { $0.contains(claudeCodeScope) }.sorted()
+        var sawExpired = false
+        for key in keys {
+            guard let entry = root[key] as? [String: Any],
+                  let token = entry["token"] as? String,
+                  !token.isEmpty
+            else { continue }
+            if let expires = QuotaParsing.number(from: entry["expiresAt"]),
+               expires > 1_000_000_000_000,
+               Date(timeIntervalSince1970: expires / 1000) <= now
+            {
+                sawExpired = true
+                continue
+            }
+            let plan = planKeys.lazy
+                .compactMap { ClaudeUsageCopy.planTitle(from: entry[$0] as? String) }
+                .first
+            return .token(token, plan: plan)
+        }
+        return sawExpired ? .expired : .missing
+    }
+
+    private static func requestUsage(token: String, plan: String?) async -> ClaudeUsageFetch {
+        var request = URLRequest(url: usageURL)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 20
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue(betaHeader, forHTTPHeaderField: "anthropic-beta")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse
+        else {
+            return .unavailable(ClaudeUsageCopy.unreachable)
+        }
+        return outcome(data: data, status: http.statusCode, plan: plan)
+    }
+
+    private static func outcome(data: Data, status: Int, plan: String?) -> ClaudeUsageFetch {
+        if status == 401 || status == 403 {
+            return .unavailable(ClaudeUsageCopy.expired)
+        }
+        guard (200..<300).contains(status) else {
+            return .unavailable(ClaudeUsageCopy.unreachable)
+        }
+        return .payload(data, plan: plan)
+    }
+
+    #if os(macOS)
+    private static func copyPassword() -> CursorKeychainPasswordResult {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "Claude Safe Storage",
+            kSecAttrAccount as String: "Claude Key",
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIAllow,
+            kSecUseOperationPrompt as String: ClaudeUsageCopy.keychainDenied,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return CursorKeychainAccess.result(status: status, data: item as? Data)
+    }
+    #else
+    private static func copyPassword() -> CursorKeychainPasswordResult {
+        .notFound
+    }
+    #endif
+}
+
+actor ClaudeSafeStorageSecrets {
+    static let shared = ClaudeSafeStorageSecrets()
+
+    private var password: Data?
+    private var promptsSuppressed = false
+    private var inFlight: Task<CursorKeychainPasswordResult, Never>?
+
+    var isPrompting: Bool { inFlight != nil }
+
+    func allowPromptAgain() {
+        promptsSuppressed = false
+    }
+
+    func password(
+        lookup: @escaping @Sendable () async -> CursorKeychainPasswordResult
+    ) async -> CursorKeychainPasswordResult {
+        if let password {
+            return .password(password)
+        }
+        if promptsSuppressed {
+            return .denied
+        }
+        if let inFlight {
+            return await inFlight.value
+        }
+        let task = Task { await lookup() }
+        inFlight = task
+        let result = lookupResult(await task.value)
+        inFlight = nil
+        switch result {
+        case .password(let data):
+            password = data
+        case .denied:
+            promptsSuppressed = true
+        case .notFound:
+            break
+        }
+        return result
+    }
+
+    private func lookupResult(_ result: CursorKeychainPasswordResult) -> CursorKeychainPasswordResult {
+        if case .password(let data) = result, data.isEmpty {
+            return .notFound
+        }
+        return result
+    }
+}
+
+// MARK: - Google Gemini / Antigravity Client (`agy` CLI)
+
+enum GeminiUsageFetch: Sendable, Equatable {
+    case payload(Data)
+    case unavailable(String)
+}
+
+enum GeminiQuotaClient {
+    struct ProcessResult: Sendable, Equatable {
+        var stdout: Data
+        var stderr: String
+        var terminationStatus: Int32
+        var timedOut: Bool
+        var launchFailed: Bool
+    }
+
+    static let maxOutputBytes = 1_048_576
+    static let maxStderrBytes = 65_536
+
+    static func executableURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> URL? {
+        if let explicit = environment["ANTIGRAVITY_CLI_PATH"] {
+            let trimmed = explicit.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let expanded = (trimmed as NSString).expandingTildeInPath
+            return isExecutable(expanded) ? URL(fileURLWithPath: expanded) : nil
+        }
+
+        var candidates: [String] = [
+            userHome.appendingPathComponent(".local/bin/agy").path,
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+            "/Applications/Antigravity.app/Contents/MacOS/agy",
+            "/Applications/Gemini.app/Contents/MacOS/agy",
+            userHome.appendingPathComponent("Applications/Antigravity.app/Contents/MacOS/agy").path,
+            userHome.appendingPathComponent("Applications/Gemini.app/Contents/MacOS/agy").path,
+        ]
+        if let pathEnv = environment["PATH"] {
+            for component in pathEnv.split(separator: ":") where !component.isEmpty {
+                let dir = (String(component) as NSString).expandingTildeInPath
+                candidates.append(URL(fileURLWithPath: dir).appendingPathComponent("agy").path)
+            }
+        }
+        var seen = Set<String>()
+        for path in candidates {
+            let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+            guard seen.insert(standardized).inserted else { continue }
+            if isExecutable(standardized) {
+                return URL(fileURLWithPath: standardized)
+            }
+        }
+        return nil
+    }
+
+    static func fetchUsage(
+        executable: URL? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        timeout: TimeInterval = 20,
+        runner: (@Sendable (URL, [String], TimeInterval) -> ProcessResult)? = nil
+    ) async -> GeminiUsageFetch {
+        guard let binary = executable ?? executableURL(environment: environment) else {
+            return .unavailable(GeminiUsageCopy.cliNotInstalled)
+        }
+        let arguments = ["-p", "/usage", "--output-format", "json"]
+        let result: ProcessResult
+        if let runner {
+            result = runner(binary, arguments, timeout)
+        } else {
+            result = runGuarded(executable: binary, arguments: arguments, environment: environment, timeout: timeout)
+        }
+        return classify(result)
+    }
+
+    static func classify(_ result: ProcessResult) -> GeminiUsageFetch {
+        if result.timedOut || result.launchFailed {
+            return .unavailable(GeminiUsageCopy.unreachable)
+        }
+        if result.terminationStatus == 0 {
+            let trimmed = String(data: result.stdout, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let trimmed, !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else {
+                return .unavailable(GeminiUsageCopy.unreadable)
+            }
+            return .payload(data)
+        }
+        let lowered = result.stderr.lowercased()
+        if lowered.contains("gemini_api_key")
+            || (result.terminationStatus == 2 && lowered.contains("api key")) {
+            return .unavailable(GeminiUsageCopy.apiKeyMode)
+        }
+        if signInMarkers.contains(where: { lowered.contains($0) }) {
+            return .unavailable(GeminiUsageCopy.signIn)
+        }
+        return .unavailable(GeminiUsageCopy.unreachable)
+    }
+
+    private static let signInMarkers = [
+        "not logged in",
+        "not signed in",
+        "unauthenticated",
+        "authentication required",
+        "login required",
+        "please sign in",
+        "please log in",
+    ]
+
+    private static func runGuarded(
+        executable: URL,
+        arguments: [String],
+        environment: [String: String],
+        timeout: TimeInterval
+    ) -> ProcessResult {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory
+            .appendingPathComponent("aiusagemeter-gemini-\(UUID().uuidString)", isDirectory: true)
+        let binDir = tempRoot.appendingPathComponent("bin", isDirectory: true)
+        do {
+            try fm.createDirectory(at: binDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let openStub = binDir.appendingPathComponent("open")
+            try Data("#!/bin/sh\nexit 1\n".utf8).write(to: openStub)
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: openStub.path)
+        } catch {
+            try? fm.removeItem(at: tempRoot)
+            return ProcessResult(stdout: Data(), stderr: "", terminationStatus: -1, timedOut: false, launchFailed: true)
+        }
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        var childEnv = environment
+        childEnv["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        childEnv["BROWSER"] = "/usr/bin/false"
+        let basePath = childEnv["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        childEnv["PATH"] = "\(binDir.path):\(basePath)"
+
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = arguments
+        process.currentDirectoryURL = tempRoot
+        process.environment = childEnv
+        process.standardInput = FileHandle.nullDevice
+
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
+
+        let stdoutCollector = BoundedDataCollector(limit: maxOutputBytes)
+        let stderrCollector = BoundedDataCollector(limit: maxStderrBytes)
+        let ioGroup = DispatchGroup()
+
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
+
+        do {
+            try process.run()
+        } catch {
+            return ProcessResult(stdout: Data(), stderr: "", terminationStatus: -1, timedOut: false, launchFailed: true)
+        }
+
+        ioGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stdoutCollector.drain(stdoutPipe.fileHandleForReading)
+            ioGroup.leave()
+        }
+        ioGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stderrCollector.drain(stderrPipe.fileHandleForReading)
+            ioGroup.leave()
+        }
+
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            forceStop(process)
+            _ = exited.wait(timeout: .now() + 1)
+            if process.isRunning {
+                process.waitUntilExit()
+            }
+            _ = ioGroup.wait(timeout: .now() + 0.5)
+            return ProcessResult(
+                stdout: Data(),
+                stderr: "",
+                terminationStatus: process.terminationStatus,
+                timedOut: true,
+                launchFailed: false
+            )
+        }
+
+        _ = ioGroup.wait(timeout: .now() + 1)
+        let stdoutData = stdoutCollector.snapshot()
+        let stderrText = String(data: stderrCollector.snapshot(), encoding: .utf8) ?? ""
+        return ProcessResult(
+            stdout: stdoutData,
+            stderr: stderrText,
+            terminationStatus: process.terminationStatus,
+            timedOut: false,
+            launchFailed: false
+        )
+    }
+
+    private static func forceStop(_ process: Process) {
+        guard process.isRunning else { return }
+        process.terminate()
+        let deadline = Date().addingTimeInterval(0.2)
+        while process.isRunning, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        guard process.isRunning else { return }
+        #if canImport(Darwin)
+        kill(process.processIdentifier, SIGKILL)
+        #endif
+    }
+
+    private final class BoundedDataCollector: @unchecked Sendable {
+        private let lock = NSLock()
+        private let limit: Int
+        private var buffer = Data()
+
+        init(limit: Int) {
+            self.limit = limit
+        }
+
+        func drain(_ handle: FileHandle) {
+            while true {
+                let chunk = handle.availableData
+                if chunk.isEmpty { break }
+                lock.lock()
+                let remaining = limit - buffer.count
+                if remaining > 0 {
+                    buffer.append(chunk.prefix(remaining))
+                }
+                lock.unlock()
+            }
+        }
+
+        func snapshot() -> Data {
+            lock.lock()
+            defer { lock.unlock() }
+            return buffer
+        }
+    }
+}
+
+// MARK: - OpenAI / ChatGPT Codex Client (`~/.codex/auth.json`)
+
+enum OpenAIUsageFetch: Sendable, Equatable {
+    case payload(Data)
+    case unavailable(String)
+}
+
+enum OpenAIQuotaClient {
+    static let usageURL = URL(string: "https://chatgpt.com/backend-api/wham/usage")!
+
+    static func authFileURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        if let raw = environment["CODEX_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return URL(fileURLWithPath: (raw as NSString).expandingTildeInPath, isDirectory: true)
+                .appendingPathComponent("auth.json")
+        }
+        return userHome.appendingPathComponent(".codex/auth.json")
+    }
+
+    static func session(
+        authURL: URL? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> (accessToken: String, accountID: String?)? {
+        let url = authURL ?? authFileURL(environment: environment, userHome: userHome)
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        let tokens = root["tokens"] as? [String: Any]
+        let accessToken = (tokens?["access_token"] as? String)
+            ?? (root["access_token"] as? String)
+        guard let accessToken, !accessToken.isEmpty else { return nil }
+        let accountID = (tokens?["account_id"] as? String)
+            ?? (root["account_id"] as? String)
+        return (accessToken, accountID)
+    }
+
+    static func hasLocalSession(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        session(environment: environment, userHome: userHome) != nil
+    }
+
+    static func fetchUsage(
+        authURL: URL? = nil,
+        perform: (@Sendable (String, String?) async -> (Data, Int)?)? = nil
+    ) async -> OpenAIUsageFetch {
+        guard let creds = session(authURL: authURL) else {
+            return .unavailable(OpenAIUsageCopy.signIn)
+        }
+        let response: (Data, Int)?
+        if let perform {
+            response = await perform(creds.accessToken, creds.accountID)
+        } else {
+            response = await requestUsage(token: creds.accessToken, accountID: creds.accountID)
+        }
+        guard let (data, status) = response else {
+            return .unavailable(OpenAIUsageCopy.unreachable)
+        }
+        if status == 401 || status == 403 {
+            return .unavailable(OpenAIUsageCopy.expired)
+        }
+        guard (200..<300).contains(status) else {
+            return .unavailable(OpenAIUsageCopy.unreachable)
+        }
+        return .payload(data)
+    }
+
+    private static func requestUsage(token: String, accountID: String?) async -> (Data, Int)? {
+        var request = URLRequest(url: usageURL)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 20
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("codex-cli", forHTTPHeaderField: "User-Agent")
+        if let accountID, !accountID.isEmpty {
+            request.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-Id")
+        }
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse
+        else { return nil }
+        return (data, http.statusCode)
+    }
+}
+
+// MARK: - GitHub Copilot Client (`gh` CLI / Copilot local auth)
+
+enum CopilotUsageFetch: Sendable, Equatable {
+    case payload(Data)
+    case unavailable(String)
+}
+
+enum CopilotQuotaClient {
+    static let usageURL = URL(string: "https://api.github.com/copilot_internal/user")!
+
+    static func ghExecutableURL(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> URL? {
+        var candidates = [
+            "/opt/homebrew/bin/gh",
+            "/usr/local/bin/gh",
+            "/usr/bin/gh",
+        ]
+        if let pathEnv = environment["PATH"] {
+            for component in pathEnv.split(separator: ":") where !component.isEmpty {
+                let dir = (String(component) as NSString).expandingTildeInPath
+                candidates.append(URL(fileURLWithPath: dir).appendingPathComponent("gh").path)
+            }
+        }
+        for path in candidates where isExecutable(path) {
+            return URL(fileURLWithPath: path)
+        }
+        return nil
+    }
+
+    static func copilotAppsURL(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        userHome.appendingPathComponent(".config/github-copilot/apps.json")
+    }
+
+    static func ghHostsURL(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        userHome.appendingPathComponent(".config/gh/hosts.yml")
+    }
+
+    static func hasLocalSession(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        if copilotAppsToken(userHome: userHome) != nil {
+            return true
+        }
+        return FileManager.default.fileExists(atPath: ghHostsURL(userHome: userHome).path)
+    }
+
+    static func copilotAppsToken(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> String? {
+        guard let data = try? Data(contentsOf: copilotAppsURL(userHome: userHome)),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        for value in root.values {
+            if let entry = value as? [String: Any],
+               let token = entry["oauth_token"] as? String,
+               !token.isEmpty {
+                return token
+            }
+        }
+        return nil
+    }
+
+    static func resolveToken(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String? {
+        if let token = copilotAppsToken(userHome: userHome) {
+            return token
+        }
+        if let gh = ghExecutableURL(environment: environment) {
+            let outcome = TimedProcess.run(executable: gh, arguments: ["auth", "token"], timeout: 3)
+            if !outcome.timedOut, outcome.terminationStatus == 0, let token = outcome.output, !token.isEmpty {
+                return token
+            }
+        }
+        return nil
+    }
+
+    static func fetchUsage(
+        tokenOverride: String? = nil,
+        perform: (@Sendable (String) async -> (Data, Int)?)? = nil
+    ) async -> CopilotUsageFetch {
+        guard let token = tokenOverride ?? resolveToken() else {
+            return .unavailable(CopilotUsageCopy.signIn)
+        }
+        let response: (Data, Int)?
+        if let perform {
+            response = await perform(token)
+        } else {
+            response = await requestUsage(token: token)
+        }
+        guard let (data, status) = response else {
+            return .unavailable(CopilotUsageCopy.unreachable)
+        }
+        if status == 401 || status == 403 {
+            return .unavailable(CopilotUsageCopy.expired)
+        }
+        if status == 404 {
+            return .unavailable(CopilotUsageCopy.noSubscription)
+        }
+        guard (200..<300).contains(status) else {
+            return .unavailable(CopilotUsageCopy.unreachable)
+        }
+        return .payload(data)
+    }
+
+    private static func requestUsage(token: String) async -> (Data, Int)? {
+        var request = URLRequest(url: usageURL)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 20
+        request.setValue("token \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("vscode/1.99.0", forHTTPHeaderField: "Editor-Version")
+        request.setValue("GitHubCopilotChat/0.26.0", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse
+        else { return nil }
+        return (data, http.statusCode)
+    }
+}
+
+// MARK: - Local Service Detection & Guided Connect Helpers
+
+enum ServiceConnectionState: Equatable, Sendable {
+    case connected
+    case needsSignIn
+    case notInstalled
+}
+
+enum AIServiceDetection {
+    /// Fast, non-prompting detection of which AI services already have a local
+    /// sign-in on this Mac. Never triggers a Keychain sheet or subprocess.
+    static func detectSignedInServices() -> Set<AIService> {
+        var found: Set<AIService> = []
+        if GrokQuotaClient.hasSignedInSession() {
+            found.insert(.grok)
+        }
+        if FileManager.default.fileExists(atPath: CursorStateStore.stateDatabase().path) {
+            found.insert(.cursor)
+        }
+        if ClaudeQuotaClient.hasLocalSession() {
+            found.insert(.claude)
+        }
+        if GeminiQuotaClient.executableURL() != nil {
+            found.insert(.gemini)
+        }
+        if OpenAIQuotaClient.hasLocalSession() {
+            found.insert(.openai)
+        }
+        if CopilotQuotaClient.hasLocalSession() {
+            found.insert(.copilot)
+        }
+        return found
+    }
+
+    static func installedAppURL(for service: AIService) -> URL? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        for path in service.appPaths {
+            if fm.fileExists(atPath: path) {
+                return URL(fileURLWithPath: path)
+            }
+            if path.hasPrefix("/Applications/") {
+                let userPath = home + path
+                if fm.fileExists(atPath: userPath) {
+                    return URL(fileURLWithPath: userPath)
+                }
+            }
+        }
+        return nil
+    }
+
+    static func localState(for service: AIService) -> ServiceConnectionState {
+        switch service {
+        case .grok:
+            if GrokQuotaClient.hasSignedInSession() { return .connected }
+            if installedAppURL(for: .grok) != nil || GrokCLIVersion.installedVersion() != nil {
+                return .needsSignIn
+            }
+            return .notInstalled
+        case .cursor:
+            if FileManager.default.fileExists(atPath: CursorStateStore.stateDatabase().path) {
+                return .connected
+            }
+            return installedAppURL(for: .cursor) != nil ? .needsSignIn : .notInstalled
+        case .claude:
+            if ClaudeQuotaClient.hasLocalSession() { return .connected }
+            return installedAppURL(for: .claude) != nil ? .needsSignIn : .notInstalled
+        case .gemini:
+            if GeminiQuotaClient.executableURL() != nil { return .connected }
+            return installedAppURL(for: .gemini) != nil ? .needsSignIn : .notInstalled
+        case .openai:
+            if OpenAIQuotaClient.hasLocalSession() { return .connected }
+            return installedAppURL(for: .openai) != nil ? .needsSignIn : .notInstalled
+        case .copilot:
+            if CopilotQuotaClient.hasLocalSession() { return .connected }
+            if CopilotQuotaClient.ghExecutableURL() != nil || installedAppURL(for: .copilot) != nil {
+                return .needsSignIn
+            }
+            return .notInstalled
+        }
+    }
+}
+
+#if os(macOS)
+import AppKit
+
+@MainActor
+enum ServiceConnectHelper {
+    static func openApp(for service: AIService) {
+        if let appURL = AIServiceDetection.installedAppURL(for: service) {
+            NSWorkspace.shared.openApplication(at: appURL, configuration: NSWorkspace.OpenConfiguration())
+        } else {
+            NSWorkspace.shared.open(service.installURL)
+        }
+    }
+
+    static func openInstallPage(for service: AIService) {
+        NSWorkspace.shared.open(service.installURL)
+    }
+
+    static func copyCommand(_ command: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(command, forType: .string)
+    }
+
+    /// Opens macOS Terminal and runs the sign-in command cleanly for the user.
+    static func runInTerminal(_ command: String) {
+        let escaped = command
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let script = """
+        tell application "Terminal"
+            activate
+            do script "\(escaped)"
+        end tell
+        """
+        if let appleScript = NSAppleScript(source: script) {
+            var error: NSDictionary?
+            appleScript.executeAndReturnError(&error)
+            if error == nil { return }
+        }
+        // Fallback: copy command and open Terminal.
+        copyCommand(command)
+        NSWorkspace.shared.openApplication(
+            at: URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app"),
+            configuration: NSWorkspace.OpenConfiguration()
+        )
+    }
+}
+#endif

@@ -116,6 +116,7 @@ struct GlassPanel<Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     var cornerRadius: CGFloat = LiquidGlass.cornerMedium
     var padding: CGFloat = 8
+    var verticalPadding: CGFloat? = nil
     var elevated: Bool = true
     var fillWidth: Bool = true
     var fillHeight: Bool = false
@@ -123,6 +124,7 @@ struct GlassPanel<Content: View>: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let vPad = verticalPadding ?? padding
         Group {
             if reduceTransparency {
                 content()
@@ -131,7 +133,8 @@ struct GlassPanel<Content: View>: View {
                         maxHeight: fillHeight ? .infinity : nil,
                         alignment: .leading
                     )
-                    .padding(padding)
+                    .padding(.horizontal, padding)
+                    .padding(.vertical, vPad)
                     .background(Color(nsColor: .controlBackgroundColor), in: shape)
             } else if #available(macOS 26, *) {
                 content()
@@ -140,7 +143,8 @@ struct GlassPanel<Content: View>: View {
                         maxHeight: fillHeight ? .infinity : nil,
                         alignment: .leading
                     )
-                    .padding(padding)
+                    .padding(.horizontal, padding)
+                    .padding(.vertical, vPad)
                     .glassEffect(.regular, in: shape)
             } else {
                 content()
@@ -149,7 +153,8 @@ struct GlassPanel<Content: View>: View {
                         maxHeight: fillHeight ? .infinity : nil,
                         alignment: .leading
                     )
-                    .padding(padding)
+                    .padding(.horizontal, padding)
+                    .padding(.vertical, vPad)
                     .background {
                         shape.fill(.regularMaterial)
                             .overlay { shape.fill(LiquidGlass.panelSheen(for: colorScheme)) }

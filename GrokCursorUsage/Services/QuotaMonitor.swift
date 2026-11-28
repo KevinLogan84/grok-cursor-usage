@@ -6,24 +6,54 @@ struct QuotaRefreshSources: Sendable {
     var sandUsage: @Sendable () async -> SandUsageFetch
     var grokBilling: @Sendable () async -> GrokBillingFetch
     var hasGrokSession: @Sendable () -> Bool
+    var claudeUsage: @Sendable () async -> ClaudeUsageFetch
+    var claudeTimedOut: @Sendable () async -> String
+    var geminiUsage: @Sendable () async -> GeminiUsageFetch
+    var openaiUsage: @Sendable () async -> OpenAIUsageFetch
+    var copilotUsage: @Sendable () async -> CopilotUsageFetch
 
     init(
         periodUsage: @escaping @Sendable () async -> CursorDashboardResult,
         sandUsage: @escaping @Sendable () async -> SandUsageFetch,
         grokBilling: @escaping @Sendable () async -> GrokBillingFetch,
-        hasGrokSession: @escaping @Sendable () -> Bool
+        hasGrokSession: @escaping @Sendable () -> Bool,
+        claudeUsage: @escaping @Sendable () async -> ClaudeUsageFetch = {
+            .unavailable(ClaudeUsageCopy.signIn)
+        },
+        claudeTimedOut: @escaping @Sendable () async -> String = {
+            ClaudeUsageCopy.unreachable
+        },
+        geminiUsage: @escaping @Sendable () async -> GeminiUsageFetch = {
+            .unavailable(GeminiUsageCopy.cliNotInstalled)
+        },
+        openaiUsage: @escaping @Sendable () async -> OpenAIUsageFetch = {
+            .unavailable(OpenAIUsageCopy.signIn)
+        },
+        copilotUsage: @escaping @Sendable () async -> CopilotUsageFetch = {
+            .unavailable(CopilotUsageCopy.signIn)
+        }
     ) {
         self.periodUsage = periodUsage
         self.sandUsage = sandUsage
         self.grokBilling = grokBilling
         self.hasGrokSession = hasGrokSession
+        self.claudeUsage = claudeUsage
+        self.claudeTimedOut = claudeTimedOut
+        self.geminiUsage = geminiUsage
+        self.openaiUsage = openaiUsage
+        self.copilotUsage = copilotUsage
     }
 
     static let live = QuotaRefreshSources(
         periodUsage: { await CursorQuotaClient.fetchPeriodUsage() },
         sandUsage: { await CursorQuotaClient.fetchSandUsage() },
         grokBilling: { await GrokQuotaClient.fetchBilling() },
-        hasGrokSession: { GrokQuotaClient.hasSignedInSession() }
+        hasGrokSession: { GrokQuotaClient.hasSignedInSession() },
+        claudeUsage: { await ClaudeQuotaClient.fetchUsage() },
+        claudeTimedOut: { await ClaudeQuotaClient.timedOutMessage() },
+        geminiUsage: { await GeminiQuotaClient.fetchUsage() },
+        openaiUsage: { await OpenAIQuotaClient.fetchUsage() },
+        copilotUsage: { await CopilotQuotaClient.fetchUsage() }
     )
 }
 
@@ -59,10 +89,29 @@ final class QuotaMonitor {
     /// Named shares of the one weekly pool. Empty when no source sent them.
     /// The card then draws one bar at the total and does not invent a split.
     private(set) var poolShares: [QuotaParsing.PoolShare] = []
+    /// Claude 5-hour and weekly windows.
+    private(set) var claudeWindows: [ClaudeWindowReading] = []
+    private(set) var claudePlanTitle: String?
+    var claudeCardTitle: String { claudePlanTitle ?? ClaudeUsageCopy.cardTitle }
+    /// Google Gemini (and Claude & GPT) windows from Antigravity.
+    private(set) var geminiWindows: [GeminiWindowReading] = []
+    /// OpenAI / ChatGPT Codex windows.
+    private(set) var openaiWindows: [ServiceWindowReading] = []
+    private(set) var openaiPlanTitle: String?
+    var openaiCardTitle: String { openaiPlanTitle ?? OpenAIUsageCopy.cardTitle }
+    /// GitHub Copilot monthly window.
+    private(set) var copilotWindows: [ServiceWindowReading] = []
+    private(set) var copilotPlanTitle: String?
+    var copilotCardTitle: String { copilotPlanTitle ?? CopilotUsageCopy.cardTitle }
+
     private(set) var lastUpdated: Date?
     private(set) var isRefreshing = false
     /// Pool the menu bar names: the one whose percent rose most recently.
     private(set) var menuBarKind: QuotaKind?
+
+    var enabledServices: Set<AIService> {
+        services?.enabledServices ?? [.grok, .cursor]
+    }
 
     /// How often a running app looks again, so the menu bar can follow the pool in use.
     static let refreshInterval: TimeInterval = 60
@@ -70,21 +119,38 @@ final class QuotaMonitor {
     private let defaults: UserDefaults
     private let notifier: QuotaAlertNotifier
     private let sources: QuotaRefreshSources
+    private let services: AIServiceSelectionStore?
     private let fetchTimeout: Duration
     private var timer: Timer?
+    private var windowResetRefresh: Task<Void, Never>?
     private var menuBarFocus: QuotaMenuBarFocus
 
     init(
         defaults: UserDefaults = .standard,
         notifier: QuotaAlertNotifier,
         sources: QuotaRefreshSources = .live,
+        services: AIServiceSelectionStore? = nil,
         fetchTimeout: Duration = .seconds(30)
     ) {
         self.defaults = defaults
         self.notifier = notifier
         self.sources = sources
+        self.services = services
         self.fetchTimeout = fetchTimeout
         bars = []
+        let enabled = services?.enabledServices ?? [.grok, .cursor]
+        if enabled.contains(.claude) {
+            claudeWindows = ClaudeUsageParsing.loadingWindows()
+        }
+        if enabled.contains(.gemini) {
+            geminiWindows = GeminiUsageParsing.loadingWindows()
+        }
+        if enabled.contains(.openai) {
+            openaiWindows = OpenAIUsageParsing.loadingWindows()
+        }
+        if enabled.contains(.copilot) {
+            copilotWindows = CopilotUsageParsing.loadingWindows()
+        }
         let stored = Self.loadFocus(from: defaults)
         menuBarFocus = stored
         menuBarKind = stored.kind
@@ -106,65 +172,223 @@ final class QuotaMonitor {
     func stop() {
         timer?.invalidate()
         timer = nil
+        windowResetRefresh?.cancel()
+        windowResetRefresh = nil
+    }
+
+    /// Call after toggling a service on or off so disabled cards disappear immediately
+    /// and newly enabled services show a loading state and refresh right away.
+    func handleServiceSelectionChanged() {
+        let enabled = enabledServices
+        if !enabled.contains(.grok) {
+            included[.superGrok] = nil
+        }
+        if !enabled.contains(.cursor) {
+            included[.cursorModels] = nil
+            included[.otherModels] = nil
+            included[.grokBot] = nil
+        }
+        bars = QuotaKind.subscriptionCases.compactMap { included[$0] }
+        if !enabled.contains(.grok) && !enabled.contains(.cursor) {
+            poolShares = []
+        }
+        if !enabled.contains(.claude) {
+            claudeWindows = []
+            claudePlanTitle = nil
+        } else if claudeWindows.isEmpty {
+            claudeWindows = ClaudeUsageParsing.loadingWindows()
+        }
+        if !enabled.contains(.gemini) {
+            geminiWindows = []
+        } else if geminiWindows.isEmpty {
+            geminiWindows = GeminiUsageParsing.loadingWindows()
+        }
+        if !enabled.contains(.openai) {
+            openaiWindows = []
+            openaiPlanTitle = nil
+        } else if openaiWindows.isEmpty {
+            openaiWindows = OpenAIUsageParsing.loadingWindows()
+        }
+        if !enabled.contains(.copilot) {
+            copilotWindows = []
+            copilotPlanTitle = nil
+        } else if copilotWindows.isEmpty {
+            copilotWindows = CopilotUsageParsing.loadingWindows()
+        }
+        Task { await refresh() }
+    }
+
+    /// True when the monitor has a live, ready reading for `service`.
+    func hasReadyReading(for service: AIService, now: Date = .now) -> Bool {
+        switch service {
+        case .grok:
+            return bars.contains { $0.kind == .superGrok && $0.isReady }
+        case .cursor:
+            return bars.contains {
+                ($0.kind == .cursorModels || $0.kind == .otherModels || $0.kind == .grokBot) && $0.isReady
+            }
+        case .claude:
+            return claudeWindows.contains { $0.isCurrent(at: now) }
+        case .gemini:
+            return geminiWindows.contains { $0.isCurrent(at: now) }
+        case .openai:
+            return openaiWindows.contains { $0.isCurrent(at: now) }
+        case .copilot:
+            return copilotWindows.contains { $0.isCurrent(at: now) }
+        }
+    }
+
+    private func scheduleWindowResetRefresh(now: Date = .now) {
+        windowResetRefresh?.cancel()
+        windowResetRefresh = nil
+        let claudeResets = claudeWindows.compactMap { $0.isCurrent(at: now) ? QuotaParsing.validResetDate($0.reset) : nil }
+        let geminiResets = geminiWindows.compactMap { $0.isCurrent(at: now) ? QuotaParsing.validResetDate($0.reset) : nil }
+        let openaiResets = openaiWindows.compactMap { $0.isCurrent(at: now) ? QuotaParsing.validResetDate($0.reset) : nil }
+        let copilotResets = copilotWindows.compactMap { $0.isCurrent(at: now) ? QuotaParsing.validResetDate($0.reset) : nil }
+        let allResets = claudeResets + geminiResets + openaiResets + copilotResets
+        guard timer != nil, let next = allResets.min() else { return }
+        let delay = max(0, next.timeIntervalSince(now)) + 5
+        windowResetRefresh = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            await self?.refresh()
+        }
     }
 
     func refresh(userInitiated: Bool = false) async {
         if isRefreshing { return }
+        let enabled = enabledServices
+        guard !enabled.isEmpty else {
+            lastUpdated = .now
+            return
+        }
         isRefreshing = true
         defer { isRefreshing = false }
         if userInitiated {
-            await CursorQuotaClient.allowKeychainPrompt()
+            if enabled.contains(.cursor) {
+                await CursorQuotaClient.allowKeychainPrompt()
+            }
+            if enabled.contains(.claude) {
+                await ClaudeQuotaClient.allowKeychainPrompt()
+            }
         }
 
         let sources = self.sources
         let timeout = fetchTimeout
+        let fetchCursor = enabled.contains(.cursor)
+        let fetchGrok = enabled.contains(.grok)
+        let fetchClaude = enabled.contains(.claude)
+        let fetchGemini = enabled.contains(.gemini)
+        let fetchOpenAI = enabled.contains(.openai)
+        let fetchCopilot = enabled.contains(.copilot)
+
         var period: CursorDashboardResult?
         var sand: SandUsageFetch?
         var grok: GrokBillingFetch?
-        var havePeriod = false
-        var haveSand = false
-        var haveGrok = false
+        var claude: ClaudeUsageFetch?
+        var gemini: GeminiUsageFetch?
+        var openai: OpenAIUsageFetch?
+        var copilot: CopilotUsageFetch?
+
+        var havePeriod = !fetchCursor
+        var haveSand = !fetchCursor
+        var haveGrok = !fetchGrok
+        var haveClaude = !fetchClaude
+        var haveGemini = !fetchGemini
+        var haveOpenAI = !fetchOpenAI
+        var haveCopilot = !fetchCopilot
         var grokSession = false
 
         await withTaskGroup(of: QuotaFetch.self) { group in
-            group.addTask {
-                await Task.detached {
-                    switch await QuotaFetchTimeout.race(timeout: timeout, work: sources.periodUsage) {
-                    case .finished(let result):
-                        return QuotaFetch.period(result)
-                    case .timedOut:
-                        // Deadline passed. A token-read timeout is `.timedOut` on the result.
-                        return QuotaFetch.period(.failed(nil))
-                    }
-                }.value
-            }
-            group.addTask {
-                await Task.detached {
-                    switch await QuotaFetchTimeout.race(timeout: timeout, work: sources.sandUsage) {
-                    case .finished(let fetch):
-                        if case .failed(_) = fetch {
-                            switch await QuotaFetchTimeout.race(timeout: timeout, work: sources.sandUsage) {
-                            case .finished(let retry):
-                                return QuotaFetch.sand(retry)
-                            case .timedOut:
-                                return QuotaFetch.sand(.failed(nil))
-                            }
+            if fetchCursor {
+                group.addTask {
+                    await Task.detached {
+                        switch await QuotaFetchTimeout.race(timeout: timeout, work: sources.periodUsage) {
+                        case .finished(let result):
+                            return QuotaFetch.period(result)
+                        case .timedOut:
+                            return QuotaFetch.period(.failed(nil))
                         }
-                        return QuotaFetch.sand(fetch)
-                    case .timedOut:
-                        return QuotaFetch.sand(.failed(nil))
-                    }
-                }.value
+                    }.value
+                }
+                group.addTask {
+                    await Task.detached {
+                        switch await QuotaFetchTimeout.race(timeout: timeout, work: sources.sandUsage) {
+                        case .finished(let fetch):
+                            if case .failed(_) = fetch {
+                                switch await QuotaFetchTimeout.race(timeout: timeout, work: sources.sandUsage) {
+                                case .finished(let retry):
+                                    return QuotaFetch.sand(retry)
+                                case .timedOut:
+                                    return QuotaFetch.sand(.failed(nil))
+                                }
+                            }
+                            return QuotaFetch.sand(fetch)
+                        case .timedOut:
+                            return QuotaFetch.sand(.failed(nil))
+                        }
+                    }.value
+                }
             }
-            group.addTask {
-                await Task.detached {
-                    switch await QuotaFetchTimeout.race(timeout: timeout, work: sources.grokBilling) {
-                    case .finished(let fetch):
-                        return QuotaFetch.grok(fetch, hasSession: sources.hasGrokSession())
-                    case .timedOut:
-                        return QuotaFetch.grok(.unavailable, hasSession: sources.hasGrokSession())
-                    }
-                }.value
+            if fetchGrok {
+                group.addTask {
+                    await Task.detached {
+                        switch await QuotaFetchTimeout.race(timeout: timeout, work: sources.grokBilling) {
+                        case .finished(let fetch):
+                            return QuotaFetch.grok(fetch, hasSession: sources.hasGrokSession())
+                        case .timedOut:
+                            return QuotaFetch.grok(.unavailable, hasSession: sources.hasGrokSession())
+                        }
+                    }.value
+                }
+            }
+            if fetchClaude {
+                group.addTask {
+                    await Task.detached {
+                        switch await QuotaFetchTimeout.race(timeout: timeout, work: sources.claudeUsage) {
+                        case .finished(let fetch):
+                            return QuotaFetch.claude(fetch)
+                        case .timedOut:
+                            return QuotaFetch.claude(.unavailable(await sources.claudeTimedOut()))
+                        }
+                    }.value
+                }
+            }
+            if fetchGemini {
+                group.addTask {
+                    await Task.detached {
+                        switch await QuotaFetchTimeout.race(timeout: timeout, work: sources.geminiUsage) {
+                        case .finished(let fetch):
+                            return QuotaFetch.gemini(fetch)
+                        case .timedOut:
+                            return QuotaFetch.gemini(.unavailable(GeminiUsageCopy.unreachable))
+                        }
+                    }.value
+                }
+            }
+            if fetchOpenAI {
+                group.addTask {
+                    await Task.detached {
+                        switch await QuotaFetchTimeout.race(timeout: timeout, work: sources.openaiUsage) {
+                        case .finished(let fetch):
+                            return QuotaFetch.openai(fetch)
+                        case .timedOut:
+                            return QuotaFetch.openai(.unavailable(OpenAIUsageCopy.unreachable))
+                        }
+                    }.value
+                }
+            }
+            if fetchCopilot {
+                group.addTask {
+                    await Task.detached {
+                        switch await QuotaFetchTimeout.race(timeout: timeout, work: sources.copilotUsage) {
+                        case .finished(let fetch):
+                            return QuotaFetch.copilot(fetch)
+                        case .timedOut:
+                            return QuotaFetch.copilot(.unavailable(CopilotUsageCopy.unreachable))
+                        }
+                    }.value
+                }
             }
             for await fetch in group {
                 switch fetch {
@@ -178,15 +402,36 @@ final class QuotaMonitor {
                     grok = data
                     grokSession = hasSession
                     haveGrok = true
+                case .claude(let data):
+                    claude = data
+                    haveClaude = true
+                case .gemini(let data):
+                    gemini = data
+                    haveGemini = true
+                case .openai(let data):
+                    openai = data
+                    haveOpenAI = true
+                case .copilot(let data):
+                    copilot = data
+                    haveCopilot = true
                 }
                 applyFetched(
+                    enabled: enabled,
                     period: period,
                     havePeriod: havePeriod,
                     sand: sand,
                     haveSand: haveSand,
                     grok: grok,
                     haveGrok: haveGrok,
-                    grokSession: grokSession
+                    grokSession: grokSession,
+                    claude: claude,
+                    haveClaude: haveClaude,
+                    gemini: gemini,
+                    haveGemini: haveGemini,
+                    openai: openai,
+                    haveOpenAI: haveOpenAI,
+                    copilot: copilot,
+                    haveCopilot: haveCopilot
                 )
             }
         }
@@ -195,15 +440,33 @@ final class QuotaMonitor {
     private var included: [QuotaKind: QuotaBar] = [:]
 
     private func applyFetched(
+        enabled: Set<AIService>,
         period: CursorDashboardResult?,
         havePeriod: Bool,
         sand: SandUsageFetch?,
         haveSand: Bool,
         grok: GrokBillingFetch?,
         haveGrok: Bool,
-        grokSession: Bool
+        grokSession: Bool,
+        claude: ClaudeUsageFetch?,
+        haveClaude: Bool,
+        gemini: GeminiUsageFetch?,
+        haveGemini: Bool,
+        openai: OpenAIUsageFetch?,
+        haveOpenAI: Bool,
+        copilot: CopilotUsageFetch?,
+        haveCopilot: Bool
     ) {
-        if havePeriod, let period {
+        if !enabled.contains(.cursor) {
+            included[.cursorModels] = nil
+            included[.otherModels] = nil
+            included[.grokBot] = nil
+        }
+        if !enabled.contains(.grok) {
+            included[.superGrok] = nil
+        }
+
+        if enabled.contains(.cursor), havePeriod, let period {
             included[.cursorModels] = nil
             included[.otherModels] = nil
             switch period {
@@ -240,7 +503,7 @@ final class QuotaMonitor {
                 )
             }
         }
-        if haveGrok, let grok {
+        if enabled.contains(.grok), haveGrok, let grok {
             switch grok {
             case .usage(let data):
                 if let bar = QuotaParsing.superGrokBar(from: data) {
@@ -268,7 +531,7 @@ final class QuotaMonitor {
                 }
             }
         }
-        if haveSand, let sand {
+        if enabled.contains(.cursor), haveSand, let sand {
             switch sand {
             case .noToken:
                 included[.grokBot] = .unavailable(
@@ -312,8 +575,6 @@ final class QuotaMonitor {
                     )
                 )
             case .payload(let data):
-                // A signed-in payload with no Grok Bot allowance omits the row.
-                // An unreadable payload keeps the last ready week only until its reset.
                 if let bar = QuotaParsing.grokBotBar(from: data) {
                     included[.grokBot] = bar
                 } else if QuotaParsing.grokBotHasNoAllowance(data) {
@@ -345,6 +606,63 @@ final class QuotaMonitor {
             sandJSON: sandData,
             billingJSON: billingData
         ) ?? []
+
+        if !enabled.contains(.claude) {
+            claudeWindows = []
+            claudePlanTitle = nil
+        } else if haveClaude, let claude {
+            switch claude {
+            case .payload(let data, let plan):
+                claudeWindows = ClaudeUsageParsing.windows(from: data)
+                if let plan { claudePlanTitle = plan }
+            case .unavailable(let message):
+                claudeWindows = ClaudeUsageParsing.unavailableWindows(message)
+            }
+        }
+
+        if !enabled.contains(.gemini) {
+            geminiWindows = []
+        } else if haveGemini, let gemini {
+            switch gemini {
+            case .payload(let data):
+                geminiWindows = GeminiUsageParsing.windows(from: data)
+            case .unavailable(let message):
+                geminiWindows = GeminiUsageParsing.unavailableWindows(message)
+            }
+        }
+
+        if !enabled.contains(.openai) {
+            openaiWindows = []
+            openaiPlanTitle = nil
+        } else if haveOpenAI, let openai {
+            switch openai {
+            case .payload(let data):
+                let parsed = OpenAIUsageParsing.parse(from: data)
+                openaiWindows = parsed.windows
+                if let plan = parsed.planTitle { openaiPlanTitle = plan }
+            case .unavailable(let message):
+                openaiWindows = OpenAIUsageParsing.unavailableWindows(message)
+            }
+        }
+
+        if !enabled.contains(.copilot) {
+            copilotWindows = []
+            copilotPlanTitle = nil
+        } else if haveCopilot, let copilot {
+            switch copilot {
+            case .payload(let data):
+                let parsed = CopilotUsageParsing.parse(from: data)
+                copilotWindows = parsed.windows
+                if let plan = parsed.planTitle { copilotPlanTitle = plan }
+            case .unavailable(let message):
+                copilotWindows = CopilotUsageParsing.unavailableWindows(message)
+            }
+        }
+
+        if haveClaude || haveGemini || haveOpenAI || haveCopilot {
+            scheduleWindowResetRefresh()
+        }
+
         lastUpdated = .now
         if havePeriod, haveSand, haveGrok {
             let next = menuBarFocus.advanced(by: bars)
@@ -501,4 +819,8 @@ private enum QuotaFetch: Sendable {
     case period(CursorDashboardResult)
     case sand(SandUsageFetch)
     case grok(GrokBillingFetch, hasSession: Bool)
+    case claude(ClaudeUsageFetch)
+    case gemini(GeminiUsageFetch)
+    case openai(OpenAIUsageFetch)
+    case copilot(CopilotUsageFetch)
 }

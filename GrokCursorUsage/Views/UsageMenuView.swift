@@ -2,6 +2,7 @@ import SwiftUI
 
 private enum MenuTab: String, CaseIterable, Identifiable {
     case usage
+    case services
     case settings
 
     var id: String { rawValue }
@@ -9,13 +10,26 @@ private enum MenuTab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .usage: "Usage"
+        case .services: "Services"
         case .settings: "Settings"
         }
     }
 }
 
+/// Shared sizing and typography across all usage meter cards so every card,
+/// bar, title, subtitle, percent/pace stack, and caption is uniform.
+private enum MeterCardStyle {
+    static let cardSpacing: CGFloat = 6
+    static let panelHorizontalPadding: CGFloat = 12
+    static let panelVerticalPadding: CGFloat = 9
+    static let meterGroupSpacing: CGFloat = 7
+    static let meterElementSpacing: CGFloat = 3
+    static let barHeight: CGFloat = 8
+}
+
 struct UsageMenuView: View {
     @Bindable var quotas: QuotaMonitor
+    @Bindable var services: AIServiceSelectionStore
     @Bindable var launchAtLogin: LaunchAtLoginManager
     @Bindable var appearance: AppearancePreferenceStore
     @Bindable var notifier: QuotaAlertNotifier
@@ -26,11 +40,17 @@ struct UsageMenuView: View {
     var onLayout: () -> Void = {}
 
     @State private var tab: MenuTab = .usage
+    @State private var expandedService: AIService?
+    @State private var copiedService: AIService?
 
     private var scale: Double { appearance.interfaceScale }
 
+    private func points(_ original: CGFloat) -> CGFloat {
+        MenuMetrics.points(original, scale: scale)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: MenuMetrics.points(12, scale: scale)) {
+        VStack(alignment: .leading, spacing: points(10)) {
             header
             if let notice = updates.notice {
                 updateBanner(notice)
@@ -42,17 +62,19 @@ struct UsageMenuView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .font(MenuMetrics.font(14, scale: scale, weight: .semibold))
+            .font(MenuMetrics.font(13, scale: scale, weight: .semibold))
             .accessibilityLabel("Section")
 
             switch tab {
             case .usage:
-                quotaCard
+                usageSection
+            case .services:
+                servicesSection
             case .settings:
                 settings
             }
         }
-        .padding(MenuMetrics.points(14, scale: scale))
+        .padding(points(12))
         .frame(width: MenuMetrics.width(for: scale))
         .liquidGlassBackground(menuShell: true, scheme: appearance.resolvedScheme)
         .environment(\.menuScale, scale)
@@ -60,27 +82,29 @@ struct UsageMenuView: View {
             await notifier.refreshAuthorizationStatus()
         }
         .onChange(of: tab) { _, _ in onLayout() }
+        .onChange(of: expandedService) { _, _ in onLayout() }
+        .onChange(of: services.enabledServices) { _, _ in onLayout() }
         .onChange(of: appearance.interfaceScale) { _, _ in onLayout() }
         .onChange(of: updates.notice) { _, _ in onLayout() }
     }
 
     private var header: some View {
         HStack(alignment: .firstTextBaseline) {
-            VStack(alignment: .leading, spacing: MenuMetrics.points(2, scale: scale)) {
-                Text("Grok & Cursor Usage")
-                    .font(MenuMetrics.font(20, scale: scale, weight: .semibold))
+            VStack(alignment: .leading, spacing: points(2)) {
+                Text("AI Usage Meter")
+                    .font(MenuMetrics.font(19, scale: scale, weight: .semibold))
                     .foregroundStyle(LiquidGlass.textPrimary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                 Text(updatedLabel)
-                    .font(MenuMetrics.font(13, scale: scale))
+                    .font(MenuMetrics.font(12, scale: scale))
                     .foregroundStyle(LiquidGlass.textSecondary)
                     .lineLimit(1)
             }
-            Spacer(minLength: MenuMetrics.points(8, scale: scale))
+            Spacer(minLength: points(8))
             if quotas.isRefreshing {
                 ProgressView()
-                    .controlSize(.regular)
+                    .controlSize(.small)
             }
             Button("Refresh") {
                 Task { await quotas.refresh(userInitiated: true) }
@@ -88,7 +112,7 @@ struct UsageMenuView: View {
             .glassPlainButton(compact: true)
             .keyboardShortcut("r")
             .disabled(quotas.isRefreshing)
-            .accessibilityHint("Reads Cursor and Grok usage again")
+            .accessibilityHint("Reads usage for your enabled AI services")
             Button("Quit") {
                 NSApp.terminate(nil)
             }
@@ -97,33 +121,345 @@ struct UsageMenuView: View {
         }
     }
 
-    private var quotaCard: some View {
-        UltraUsageCard(
-            bars: quotas.bars,
-            poolShares: quotas.poolShares,
-            scale: scale,
-            isRefreshing: quotas.isRefreshing
-        )
+    // MARK: - Usage Tab (Dynamic Cards)
+
+    private var usageSection: some View {
+        VStack(alignment: .leading, spacing: points(MeterCardStyle.cardSpacing)) {
+            if services.enabledServices.isEmpty {
+                emptyServicesCard
+            } else {
+                if services.isEnabled(.grok) || services.isEnabled(.cursor) {
+                    GrokCursorCard(
+                        bars: quotas.bars,
+                        poolShares: quotas.poolShares,
+                        grokEnabled: services.isEnabled(.grok),
+                        cursorEnabled: services.isEnabled(.cursor),
+                        scale: scale,
+                        isRefreshing: quotas.isRefreshing,
+                        onConnect: { target in
+                            openConnectGuide(for: target)
+                        }
+                    )
+                }
+
+                if services.isEnabled(.claude) {
+                    PlanUsageCard(
+                        title: quotas.claudeCardTitle,
+                        windows: quotas.claudeWindows,
+                        scale: scale,
+                        connectLabel: "Connect Claude",
+                        onConnect: { openConnectGuide(for: .claude) }
+                    )
+                }
+
+                if services.isEnabled(.gemini) {
+                    let sections = GeminiUsageParsing.cardSections(from: quotas.geminiWindows)
+                    if sections.isEmpty {
+                        PlanUsageCard(
+                            title: GeminiUsageCopy.cardTitle,
+                            windows: GeminiUsageParsing.loadingWindows(),
+                            scale: scale,
+                            connectLabel: "Connect Google Gemini",
+                            onConnect: { openConnectGuide(for: .gemini) }
+                        )
+                    } else {
+                        ForEach(sections) { section in
+                            PlanUsageCard(
+                                title: section.title,
+                                windows: section.windows,
+                                scale: scale,
+                                connectLabel: section.id == "google-gemini" ? "Connect Google Gemini" : nil,
+                                onConnect: { openConnectGuide(for: .gemini) }
+                            )
+                        }
+                    }
+                }
+
+                if services.isEnabled(.openai) {
+                    PlanUsageCard(
+                        title: quotas.openaiCardTitle,
+                        windows: quotas.openaiWindows,
+                        scale: scale,
+                        connectLabel: "Connect ChatGPT / Codex",
+                        onConnect: { openConnectGuide(for: .openai) }
+                    )
+                }
+
+                if services.isEnabled(.copilot) {
+                    PlanUsageCard(
+                        title: quotas.copilotCardTitle,
+                        windows: quotas.copilotWindows,
+                        scale: scale,
+                        connectLabel: "Connect GitHub Copilot",
+                        onConnect: { openConnectGuide(for: .copilot) }
+                    )
+                }
+
+                HStack {
+                    Button {
+                        tab = .services
+                    } label: {
+                        Label("Manage Services", systemImage: "slider.horizontal.3")
+                            .font(MenuMetrics.font(12, scale: scale, weight: .medium))
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(LiquidGlass.accent)
+                    Spacer()
+                    Text("\(services.enabledServices.count) active")
+                        .font(MenuMetrics.font(11.5, scale: scale))
+                        .foregroundStyle(LiquidGlass.textSecondary)
+                }
+                .padding(.top, points(2))
+            }
+        }
     }
 
+    private var emptyServicesCard: some View {
+        GlassPanel(
+            padding: points(MeterCardStyle.panelHorizontalPadding),
+            verticalPadding: points(12)
+        ) {
+            VStack(alignment: .leading, spacing: points(10)) {
+                Text("Choose Your AI Services")
+                    .font(MenuMetrics.font(16, scale: scale, weight: .semibold))
+                    .foregroundStyle(LiquidGlass.textPrimary)
+                Text("Pick the subscriptions you use. Only the services you turn on will appear here.")
+                    .font(MenuMetrics.font(12.5, scale: scale))
+                    .foregroundStyle(LiquidGlass.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                VStack(alignment: .leading, spacing: points(6)) {
+                    ForEach(AIService.allCases) { service in
+                        HStack(spacing: points(8)) {
+                            Image(systemName: service.symbolName)
+                                .font(MenuMetrics.font(13, scale: scale))
+                                .foregroundStyle(LiquidGlass.accent)
+                                .frame(width: points(18))
+                            Text(service.displayName)
+                                .font(MenuMetrics.font(13.5, scale: scale, weight: .medium))
+                                .foregroundStyle(LiquidGlass.textPrimary)
+                            Spacer()
+                            Button("Add") {
+                                enableAndGuide(service)
+                            }
+                            .glassPlainButton(compact: true)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    // MARK: - Services Tab (Dynamic Picker + Connect Tools)
+
+    private var servicesSection: some View {
+        VStack(alignment: .leading, spacing: points(6)) {
+            Text("Turn on the AI subscriptions you use. Click any service for quick connection tools.")
+                .font(MenuMetrics.font(12, scale: scale))
+                .foregroundStyle(LiquidGlass.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, points(2))
+
+            ForEach(AIService.allCases) { service in
+                serviceRow(service)
+            }
+        }
+    }
+
+    private func serviceRow(_ service: AIService) -> some View {
+        let isEnabled = services.isEnabled(service)
+        let isExpanded = expandedService == service
+        let status = connectionStatus(for: service)
+
+        return GlassPanel(
+            padding: points(11),
+            verticalPadding: points(8)
+        ) {
+            VStack(alignment: .leading, spacing: points(8)) {
+                HStack(alignment: .center, spacing: points(8)) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            expandedService = isExpanded ? nil : service
+                        }
+                    } label: {
+                        HStack(spacing: points(8)) {
+                            Image(systemName: service.symbolName)
+                                .font(MenuMetrics.font(14, scale: scale, weight: .semibold))
+                                .foregroundStyle(isEnabled ? LiquidGlass.accent : LiquidGlass.textSecondary)
+                                .frame(width: points(18))
+                            VStack(alignment: .leading, spacing: points(1)) {
+                                HStack(spacing: points(6)) {
+                                    Text(service.displayName)
+                                        .font(MenuMetrics.font(14, scale: scale, weight: .semibold))
+                                        .foregroundStyle(LiquidGlass.textPrimary)
+                                        .lineLimit(1)
+                                    statusPill(status)
+                                }
+                                Text(service.tagline)
+                                    .font(MenuMetrics.font(11.5, scale: scale))
+                                    .foregroundStyle(LiquidGlass.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            Spacer(minLength: points(4))
+                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                .font(MenuMetrics.font(10.5, scale: scale, weight: .semibold))
+                                .foregroundStyle(LiquidGlass.textSecondary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Toggle("", isOn: Binding(
+                        get: { services.isEnabled(service) },
+                        set: { newValue in
+                            services.setEnabled(service, newValue)
+                            quotas.handleServiceSelectionChanged()
+                            if newValue, status != .connected {
+                                expandedService = service
+                            }
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                    .accessibilityLabel("Enable \(service.displayName)")
+                }
+
+                if isExpanded {
+                    Divider()
+                        .opacity(0.35)
+                    connectGuide(for: service)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func connectGuide(for service: AIService) -> some View {
+        let appInstalled = AIServiceDetection.installedAppURL(for: service) != nil
+        return VStack(alignment: .leading, spacing: points(7)) {
+            Text(service.connectSummary)
+                .font(MenuMetrics.font(12, scale: scale))
+                .foregroundStyle(LiquidGlass.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: points(6)) {
+                if appInstalled {
+                    Button("Open App") {
+                        ServiceConnectHelper.openApp(for: service)
+                    }
+                    .glassProminentButton(compact: true)
+                } else {
+                    Button(service.installButtonTitle) {
+                        ServiceConnectHelper.openInstallPage(for: service)
+                    }
+                    .glassPlainButton(compact: true)
+                }
+
+                if let command = service.terminalCommand {
+                    Button("Run `\(command)`") {
+                        ServiceConnectHelper.runInTerminal(command)
+                    }
+                    .glassPlainButton(compact: true)
+
+                    Button(copiedService == service ? "Copied" : "Copy") {
+                        ServiceConnectHelper.copyCommand(command)
+                        copiedService = service
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(2))
+                            if copiedService == service {
+                                copiedService = nil
+                            }
+                        }
+                    }
+                    .glassPlainButton(compact: true)
+                }
+            }
+
+            HStack(spacing: points(10)) {
+                if service == .grok {
+                    Button("Full Disk Access (Grok.app)") {
+                        Self.openFullDiskAccessSettings()
+                    }
+                    .font(MenuMetrics.font(12, scale: scale))
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(LiquidGlass.accent)
+                }
+                Spacer()
+                Button("Check Connection") {
+                    if !services.isEnabled(service) {
+                        services.setEnabled(service, true)
+                        quotas.handleServiceSelectionChanged()
+                    } else {
+                        Task { await quotas.refresh(userInitiated: true) }
+                    }
+                }
+                .font(MenuMetrics.font(12, scale: scale, weight: .semibold))
+                .buttonStyle(.borderless)
+                .foregroundStyle(LiquidGlass.accent)
+            }
+        }
+    }
+
+    private func connectionStatus(for service: AIService) -> ServiceConnectionState {
+        if quotas.hasReadyReading(for: service) {
+            return .connected
+        }
+        return AIServiceDetection.localState(for: service)
+    }
+
+    private func statusPill(_ state: ServiceConnectionState) -> some View {
+        let (label, color): (String, Color) = switch state {
+        case .connected: ("Connected", Color(nsColor: .systemGreen))
+        case .needsSignIn: ("Sign in", Color(nsColor: .systemOrange))
+        case .notInstalled: ("Setup", LiquidGlass.textSecondary)
+        }
+        return HStack(spacing: points(3)) {
+            Circle()
+                .fill(color)
+                .frame(width: points(6), height: points(6))
+            Text(label)
+                .font(MenuMetrics.font(10.5, scale: scale, weight: .medium))
+                .foregroundStyle(color)
+        }
+    }
+
+    private func openConnectGuide(for service: AIService) {
+        expandedService = service
+        tab = .services
+    }
+
+    private func enableAndGuide(_ service: AIService) {
+        services.setEnabled(service, true)
+        quotas.handleServiceSelectionChanged()
+        if connectionStatus(for: service) != .connected {
+            expandedService = service
+            tab = .services
+        }
+    }
+
+    // MARK: - Settings Tab
+
     private var settings: some View {
-        GlassPanel(padding: MenuMetrics.points(16, scale: scale)) {
-            VStack(alignment: .leading, spacing: MenuMetrics.points(16, scale: scale)) {
-                VStack(alignment: .leading, spacing: MenuMetrics.points(6, scale: scale)) {
+        GlassPanel(padding: points(14)) {
+            VStack(alignment: .leading, spacing: points(14)) {
+                VStack(alignment: .leading, spacing: points(6)) {
                     HStack {
                         Text("Text Size")
-                            .font(MenuMetrics.font(16, scale: scale, weight: .semibold))
+                            .font(MenuMetrics.font(15, scale: scale, weight: .semibold))
                             .foregroundStyle(LiquidGlass.textPrimary)
                         Spacer()
                         Text("\(sizePercent)%")
-                            .font(MenuMetrics.font(14, scale: scale, weight: .semibold, monospaced: true))
+                            .font(MenuMetrics.font(13, scale: scale, weight: .semibold, monospaced: true))
                             .foregroundStyle(LiquidGlass.textSecondary)
                             .accessibilityHidden(true)
                         if abs(scale - MenuMetrics.defaultScale) > 0.001 {
                             Button("Reset") {
                                 appearance.interfaceScale = MenuMetrics.defaultScale
                             }
-                            .font(MenuMetrics.font(14, scale: scale))
+                            .font(MenuMetrics.font(13, scale: scale))
                             .buttonStyle(.borderless)
                             .accessibilityHint("Returns text to the default size")
                         }
@@ -144,55 +480,57 @@ struct UsageMenuView: View {
                     .labelsHidden()
                     .accessibilityValue("\(sizePercent) percent")
                     Text("Scales the text and the whole menu.")
-                        .font(MenuMetrics.font(13, scale: scale))
+                        .font(MenuMetrics.font(12, scale: scale))
                         .foregroundStyle(LiquidGlass.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                VStack(alignment: .leading, spacing: MenuMetrics.points(6, scale: scale)) {
+                VStack(alignment: .leading, spacing: points(6)) {
                     Text("Appearance")
-                        .font(MenuMetrics.font(16, scale: scale, weight: .semibold))
+                        .font(MenuMetrics.font(15, scale: scale, weight: .semibold))
                         .foregroundStyle(LiquidGlass.textPrimary)
                     AppearancePicker(preference: $appearance.preference)
                     Text("System follows this Mac. Light or Dark keeps the menu that way.")
-                        .font(MenuMetrics.font(13, scale: scale))
+                        .font(MenuMetrics.font(12, scale: scale))
                         .foregroundStyle(LiquidGlass.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                VStack(alignment: .leading, spacing: MenuMetrics.points(6, scale: scale)) {
-                    Text("Grok Sign-In")
-                        .font(MenuMetrics.font(16, scale: scale, weight: .semibold))
-                        .foregroundStyle(LiquidGlass.textPrimary)
-                    Picker("Grok Sign-In", selection: $grokSource.source) {
-                        ForEach(GrokSignInSource.allCases) { source in
-                            Text(source.title).tag(source)
+                if services.isEnabled(.grok) {
+                    VStack(alignment: .leading, spacing: points(6)) {
+                        Text("Grok Sign-In")
+                            .font(MenuMetrics.font(15, scale: scale, weight: .semibold))
+                            .foregroundStyle(LiquidGlass.textPrimary)
+                        Picker("Grok Sign-In", selection: $grokSource.source) {
+                            ForEach(GrokSignInSource.allCases) { source in
+                                Text(source.title).tag(source)
+                            }
                         }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .font(MenuMetrics.font(14, scale: scale))
-                    Text(grokSourceHint)
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
                         .font(MenuMetrics.font(13, scale: scale))
-                        .foregroundStyle(LiquidGlass.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if grokSource.source.usesGrokApp {
-                        Button("Open Full Disk Access Settings") {
-                            Self.openFullDiskAccessSettings()
+                        Text(grokSourceHint)
+                            .font(MenuMetrics.font(12, scale: scale))
+                            .foregroundStyle(LiquidGlass.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if grokSource.source.usesGrokApp {
+                            Button("Open Full Disk Access Settings") {
+                                Self.openFullDiskAccessSettings()
+                            }
+                            .font(MenuMetrics.font(13, scale: scale))
+                            .buttonStyle(.borderless)
                         }
-                        .font(MenuMetrics.font(14, scale: scale))
-                        .buttonStyle(.borderless)
                     }
-                }
-                .onChange(of: grokSource.source) { _, _ in
-                    Task { await quotas.refresh() }
+                    .onChange(of: grokSource.source) { _, _ in
+                        Task { await quotas.refresh() }
+                    }
                 }
 
                 Toggle("Open at Login", isOn: launchAtLoginBinding)
-                    .font(MenuMetrics.font(16, scale: scale))
-                VStack(alignment: .leading, spacing: MenuMetrics.points(8, scale: scale)) {
+                    .font(MenuMetrics.font(15, scale: scale))
+                VStack(alignment: .leading, spacing: points(8)) {
                     Toggle("Spike Alerts", isOn: $notifier.alertsEnabled)
-                        .font(MenuMetrics.font(16, scale: scale))
+                        .font(MenuMetrics.font(15, scale: scale))
                         .onChange(of: notifier.alertsEnabled) { _, enabled in
                             guard enabled else { return }
                             Task { await notifier.requestAuthorizationIfNeeded() }
@@ -205,16 +543,16 @@ struct UsageMenuView: View {
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
-                        .font(MenuMetrics.font(14, scale: scale))
+                        .font(MenuMetrics.font(13, scale: scale))
                         .accessibilityLabel("Notify")
-                        VStack(alignment: .leading, spacing: MenuMetrics.points(6, scale: scale)) {
+                        VStack(alignment: .leading, spacing: points(6)) {
                             HStack {
                                 Text("Amount")
-                                    .font(MenuMetrics.font(16, scale: scale, weight: .semibold))
+                                    .font(MenuMetrics.font(15, scale: scale, weight: .semibold))
                                     .foregroundStyle(LiquidGlass.textPrimary)
                                 Spacer()
                                 Text("\(notifier.stepPercent)%")
-                                    .font(MenuMetrics.font(14, scale: scale, weight: .semibold, monospaced: true))
+                                    .font(MenuMetrics.font(13, scale: scale, weight: .semibold, monospaced: true))
                                     .foregroundStyle(LiquidGlass.textSecondary)
                                     .accessibilityHidden(true)
                             }
@@ -226,18 +564,18 @@ struct UsageMenuView: View {
                                 Text("Amount")
                             } minimumValueLabel: {
                                 Text("\(QuotaBurnEvaluator.minimumPercent)%")
-                                    .font(MenuMetrics.font(12, scale: scale))
+                                    .font(MenuMetrics.font(11.5, scale: scale))
                                     .foregroundStyle(LiquidGlass.textSecondary)
                             } maximumValueLabel: {
                                 Text("\(QuotaBurnEvaluator.maximumPercent)%")
-                                    .font(MenuMetrics.font(12, scale: scale))
+                                    .font(MenuMetrics.font(11.5, scale: scale))
                                     .foregroundStyle(LiquidGlass.textSecondary)
                             }
                             .labelsHidden()
                             .accessibilityValue("\(notifier.stepPercent) percent")
                         }
                         Text(notifier.spikeHint)
-                            .font(MenuMetrics.font(13, scale: scale))
+                            .font(MenuMetrics.font(12, scale: scale))
                             .foregroundStyle(LiquidGlass.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -246,40 +584,36 @@ struct UsageMenuView: View {
                     Button("Open Notification Settings") {
                         QuotaAlertNotifier.openNotificationSettings()
                     }
-                    .font(MenuMetrics.font(14, scale: scale))
+                    .font(MenuMetrics.font(13, scale: scale))
                     .buttonStyle(.borderless)
                 }
-                Text("Uses the Cursor and Grok sign-ins already on this Mac. Usage is requested only from Cursor and xAI. The latest numbers sync through your iCloud for the iPhone app.")
-                    .font(MenuMetrics.font(13, scale: scale))
+                Text("Reads only local sign-ins for the AI services you turn on. No server, no analytics. Latest numbers sync through your iCloud for the iPhone viewer.")
+                    .font(MenuMetrics.font(12, scale: scale))
                     .foregroundStyle(LiquidGlass.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Guide", action: onShowGuide)
                         .glassPlainButton(compact: true)
-                    Spacer(minLength: MenuMetrics.points(8, scale: scale))
+                    Spacer(minLength: points(8))
                     SendFeedbackButton()
                         .glassPlainButton(compact: true)
                 }
-                Text("Send Feedback opens a mail draft. If this Mac’s default email app is a browser, the address is shown so you can copy it. Nothing is sent until you send it.")
-                    .font(MenuMetrics.font(13, scale: scale))
-                    .foregroundStyle(LiquidGlass.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     private func updateBanner(_ notice: AppUpdateNotice) -> some View {
-        HStack(alignment: .center, spacing: MenuMetrics.points(8, scale: scale)) {
-            VStack(alignment: .leading, spacing: MenuMetrics.points(2, scale: scale)) {
+        HStack(alignment: .center, spacing: points(8)) {
+            VStack(alignment: .leading, spacing: points(2)) {
                 Text("Update available")
-                    .font(MenuMetrics.font(14, scale: scale, weight: .semibold))
+                    .font(MenuMetrics.font(13.5, scale: scale, weight: .semibold))
                     .foregroundStyle(LiquidGlass.textPrimary)
                 Text("\(notice.versionLabel) is ready.")
-                    .font(MenuMetrics.font(13, scale: scale))
+                    .font(MenuMetrics.font(12, scale: scale))
                     .foregroundStyle(LiquidGlass.textSecondary)
             }
-            Spacer(minLength: MenuMetrics.points(8, scale: scale))
+            Spacer(minLength: points(8))
             Button("Update", action: onShowUpdate)
                 .glassPlainButton(compact: true)
                 .accessibilityHint("Shows what’s new and where to download it")
@@ -291,7 +625,7 @@ struct UsageMenuView: View {
         case .cli:
             "Uses the grok CLI login (run grok login in Terminal). No extra permissions."
         case .cliAndGrokApp:
-            "Falls back to Grok.app’s sign-in when the CLI has none. Needs Full Disk Access for Grok & Cursor Usage."
+            "Falls back to Grok.app’s sign-in when the CLI has none. Needs Full Disk Access."
         }
     }
 
@@ -334,73 +668,58 @@ struct UsageMenuView: View {
         formatter.unitsStyle = .short
         return "Updated \(formatter.localizedString(for: date, relativeTo: .now))"
     }
-
 }
 
-/// One shared weekly bar. The total is the highest ready pool.
-private struct UltraUsageCard: View {
+// MARK: - Grok / Cursor / Grok Ultra Card (Uniform MeterCardStyle)
+
+private struct GrokCursorCard: View {
     var bars: [QuotaBar]
     var poolShares: [QuotaParsing.PoolShare]
+    var grokEnabled: Bool
+    var cursorEnabled: Bool
     var scale: Double
     var isRefreshing: Bool
     var now: Date = .now
+    var onConnect: (AIService) -> Void
 
-    /// Blue, yellow, red. Grok is a meter of the same total, not a fourth share.
     private static let segmentOrder: [QuotaKind] = [.grokBot, .cursorModels, .otherModels]
-    /// Ready readings that can set the total, including Grok.
-    private static let allowanceOrder: [QuotaKind] = [.grokBot, .cursorModels, .otherModels, .superGrok]
 
-    var body: some View {
-        GlassPanel(padding: MenuMetrics.points(16, scale: scale)) {
-            VStack(alignment: .leading, spacing: MenuMetrics.points(12, scale: scale)) {
-                Text("Ultra Usage")
-                    .font(MenuMetrics.font(18, scale: scale, weight: .semibold))
-                    .foregroundStyle(LiquidGlass.textPrimary)
-                    .accessibilityAddTraits(.isHeader)
-                if bars.isEmpty {
-                    Text(isRefreshing ? "Checking which plans are on this Mac…" : "No usage pools found")
-                        .font(MenuMetrics.font(14, scale: scale))
-                        .foregroundStyle(LiquidGlass.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    combinedBar
-                    if let shares = splitShares {
-                        legend(shares)
-                    }
-                    if !resetLines.isEmpty {
-                        VStack(spacing: MenuMetrics.points(2, scale: scale)) {
-                            ForEach(resetLines, id: \.self) { line in
-                                Text(line)
-                                    .font(MenuMetrics.font(14, scale: scale))
-                                    .foregroundStyle(LiquidGlass.textPrimary)
-                                    .multilineTextAlignment(.center)
-                                    .lineLimit(2)
-                                    .minimumScaleFactor(0.75)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .frame(maxWidth: .infinity, alignment: .center)
-                                    .accessibilityLabel(line)
-                            }
-                        }
-                    }
-                    if !unavailableNotes.isEmpty {
-                        VStack(alignment: .leading, spacing: MenuMetrics.points(4, scale: scale)) {
-                            ForEach(unavailableNotes, id: \.self) { note in
-                                Text(note)
-                                    .font(MenuMetrics.font(13, scale: scale))
-                                    .foregroundStyle(LiquidGlass.textSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+    private func points(_ original: CGFloat) -> CGFloat {
+        MenuMetrics.points(original, scale: scale)
+    }
+
+    private var activeKinds: [QuotaKind] {
+        var kinds: [QuotaKind] = []
+        if cursorEnabled {
+            kinds.append(contentsOf: [.grokBot, .cursorModels, .otherModels])
         }
-        .accessibilityElement(children: .contain)
+        if grokEnabled {
+            kinds.append(.superGrok)
+        }
+        return kinds
+    }
+
+    private var cardTitle: String {
+        if grokEnabled && cursorEnabled {
+            return GrokUltraCopy.cardTitle
+        }
+        if grokEnabled {
+            if let ready = bars.first(where: { $0.kind == .superGrok && $0.isReady }) {
+                return ready.title
+            }
+            return "Grok"
+        }
+        if let ready = bars.first(where: { $0.kind == .grokBot && $0.isReady }) {
+            return ready.title == "Grok Bot" ? GrokUltraCopy.cardTitle : ready.title
+        }
+        if let ready = bars.first(where: { ($0.kind == .cursorModels || $0.kind == .otherModels) && $0.isReady }) {
+            return ready.title
+        }
+        return "Cursor"
     }
 
     private var readySamples: [(kind: QuotaKind, bar: QuotaBar)] {
-        Self.allowanceOrder.compactMap { kind in
+        activeKinds.compactMap { kind in
             guard let bar = bars.first(where: { $0.kind == kind }), bar.state == .ready else {
                 return nil
             }
@@ -421,8 +740,6 @@ private struct UltraUsageCard: View {
         )
     }
 
-    /// Named shares that add up to the total. Nil when the sources did not
-    /// send that split, which is the usual case: one mark at the total.
     private var splitShares: [QuotaParsing.PoolShare]? {
         guard !poolShares.isEmpty else { return nil }
         let ordered = Self.segmentOrder.compactMap { kind in
@@ -461,32 +778,101 @@ private struct UltraUsageCard: View {
             }
     }
 
-    private var combinedBar: some View {
-        HStack(alignment: .center, spacing: MenuMetrics.points(8, scale: scale)) {
-            SegmentedAllowanceBar(
-                segments: drawnSegments,
-                height: MenuMetrics.points(10, scale: scale)
-            )
-            .frame(maxWidth: .infinity)
-            .accessibilityHidden(true)
+    var body: some View {
+        GlassPanel(
+            padding: points(MeterCardStyle.panelHorizontalPadding),
+            verticalPadding: points(MeterCardStyle.panelVerticalPadding)
+        ) {
+            VStack(alignment: .leading, spacing: points(MeterCardStyle.meterElementSpacing)) {
+                HStack(alignment: .bottom, spacing: points(6)) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(cardTitle)
+                            .font(MenuMetrics.font(17, scale: scale, weight: .semibold))
+                            .foregroundStyle(LiquidGlass.textPrimary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                            .accessibilityAddTraits(.isHeader)
+                        Text("Weekly")
+                            .font(MenuMetrics.font(11.5, scale: scale, weight: .semibold))
+                            .foregroundStyle(LiquidGlass.textPrimary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    Spacer(minLength: points(4))
+                    VStack(alignment: .trailing, spacing: points(1)) {
+                        Text(totalUsedText)
+                            .font(MenuMetrics.font(14, scale: scale, weight: .semibold, monospaced: true))
+                            .foregroundStyle(totalUsageColor)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        if let pace = combined?.pace {
+                            Text(pace.text)
+                                .font(MenuMetrics.font(14, scale: scale, weight: .semibold, monospaced: true))
+                                .foregroundStyle(subscriptionPaceColor(pace))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(totalAccessibility)
+                }
 
-            VStack(alignment: .trailing, spacing: MenuMetrics.points(1, scale: scale)) {
-                Text(totalUsedText)
-                    .font(MenuMetrics.font(18, scale: scale, weight: .semibold, monospaced: true))
-                    .foregroundStyle(totalUsageColor)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                if let pace = combined?.pace {
-                    Text(pace.text)
-                        .font(MenuMetrics.font(15, scale: scale, weight: .semibold, monospaced: true))
-                        .foregroundStyle(subscriptionPaceColor(pace))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
+                if combined != nil {
+                    SegmentedAllowanceBar(
+                        segments: drawnSegments,
+                        height: points(MeterCardStyle.barHeight)
+                    )
+                    .frame(maxWidth: .infinity)
+                    .accessibilityHidden(true)
+                } else if isRefreshing && bars.isEmpty {
+                    Text("Checking \(cardTitle) usage…")
+                        .font(MenuMetrics.font(11.5, scale: scale))
+                        .foregroundStyle(LiquidGlass.textSecondary)
+                }
+
+                if let shares = splitShares {
+                    legend(shares)
+                }
+
+                if !resetLines.isEmpty {
+                    VStack(spacing: points(2)) {
+                        ForEach(resetLines, id: \.self) { line in
+                            Text(line)
+                                .font(MenuMetrics.font(11, scale: scale))
+                                .foregroundStyle(LiquidGlass.textPrimary)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .accessibilityLabel(line)
+                        }
+                    }
+                }
+
+                if !unavailableNotes.isEmpty {
+                    VStack(alignment: .leading, spacing: points(4)) {
+                        ForEach(unavailableNotes, id: \.self) { note in
+                            Text(note)
+                                .font(MenuMetrics.font(11.5, scale: scale))
+                                .foregroundStyle(LiquidGlass.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+
+                if combined == nil && !isRefreshing {
+                    Button(grokEnabled && !cursorEnabled ? "Connect Grok" : "Connect \(cardTitle)") {
+                        onConnect(grokEnabled && !cursorEnabled ? .grok : .cursor)
+                    }
+                    .font(MenuMetrics.font(12, scale: scale, weight: .semibold))
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(LiquidGlass.accent)
+                    .padding(.top, points(2))
                 }
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(totalAccessibility)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .accessibilityElement(children: .contain)
     }
 
     private var totalUsedText: String {
@@ -498,21 +884,19 @@ private struct UltraUsageCard: View {
         Int((combined?.usedPercent ?? 0).rounded())
     }
 
-    /// Matches the single bar. The dash stays the current primary color.
     private var totalUsageColor: Color {
         guard combined != nil else { return LiquidGlass.textPrimary }
         return usageFillColor(displayedPercent: displayedTotalPercent)
     }
 
     private var totalAccessibility: String {
-        guard let combined else { return "Ultra usage unavailable" }
+        guard let combined else { return "\(cardTitle) unavailable" }
         if let pace = combined.pace {
-            return "Ultra usage, \(totalUsedText), \(pace.text)"
+            return "\(cardTitle), \(totalUsedText), \(pace.text)"
         }
-        return "Ultra usage, \(totalUsedText)"
+        return "\(cardTitle), \(totalUsedText)"
     }
 
-    /// Ready pools that print as the same Chicago minute share one reset line.
     private var sharedReset: Date? {
         let resets = readySamples.compactMap(\.bar.periodEnd)
         guard resets.count == readySamples.count,
@@ -522,7 +906,6 @@ private struct UltraUsageCard: View {
         return resets.first
     }
 
-    /// The shared Chicago minute, or each distinct reset when the pools differ.
     private var resetLines: [String] {
         if let reset = sharedReset {
             return [QuotaParsing.subscriptionResetLine(reset: reset, now: now)]
@@ -538,11 +921,9 @@ private struct UltraUsageCard: View {
         return lines
     }
 
-    /// Sign-in and week-reset hints for pools that are not ready. Repeated
-    /// sentences, such as the same Cursor message on Auto and API, show once.
     private var unavailableNotes: [String] {
         var lines: [String] = []
-        for kind in QuotaKind.subscriptionCases {
+        for kind in activeKinds {
             guard let bar = bars.first(where: { $0.kind == kind }),
                   bar.state != .ready,
                   !bar.isLoadingPlaceholder,
@@ -555,38 +936,34 @@ private struct UltraUsageCard: View {
     }
 
     private func legend(_ shares: [QuotaParsing.PoolShare]) -> some View {
-        HStack(alignment: .top, spacing: MenuMetrics.points(10, scale: scale)) {
+        HStack(alignment: .top, spacing: points(10)) {
             ForEach(shares) { share in
-                legendColumn(share)
+                VStack(alignment: .leading, spacing: points(2)) {
+                    HStack(spacing: points(5)) {
+                        Circle()
+                            .fill(segmentColor(share.kind))
+                            .frame(width: points(8), height: points(8))
+                            .accessibilityHidden(true)
+                        Text(legendTitle(share.kind))
+                            .font(MenuMetrics.font(12, scale: scale, weight: .semibold))
+                            .foregroundStyle(LiquidGlass.textPrimary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                    }
+                    Text("\(Int(share.percent.rounded()))% used")
+                        .font(MenuMetrics.font(13, scale: scale, weight: .semibold, monospaced: true))
+                        .foregroundStyle(
+                            usageLevelColor(
+                                displayedPercent: Int(share.percent.rounded()),
+                                unchanged: segmentColor(share.kind)
+                            )
+                        )
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-    }
-
-    private func legendColumn(_ share: QuotaParsing.PoolShare) -> some View {
-        VStack(alignment: .leading, spacing: MenuMetrics.points(3, scale: scale)) {
-            HStack(spacing: MenuMetrics.points(6, scale: scale)) {
-                Circle()
-                    .fill(segmentColor(share.kind))
-                    .frame(
-                        width: MenuMetrics.points(9, scale: scale),
-                        height: MenuMetrics.points(9, scale: scale)
-                    )
-                    .accessibilityHidden(true)
-                Text(legendTitle(share.kind))
-                    .font(MenuMetrics.font(14, scale: scale, weight: .semibold))
-                    .foregroundStyle(LiquidGlass.textPrimary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-            }
-            Text(legendPercent(share))
-                .font(MenuMetrics.font(16, scale: scale, weight: .semibold, monospaced: true))
-                .foregroundStyle(legendPercentColor(share))
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(legendTitle(share.kind)), \(legendPercent(share))")
     }
 
     private func legendTitle(_ kind: QuotaKind) -> String {
@@ -598,18 +975,6 @@ private struct UltraUsageCard: View {
         }
     }
 
-    private func legendPercent(_ share: QuotaParsing.PoolShare) -> String {
-        "\(Int(share.percent.rounded()))% used"
-    }
-
-    /// The dot keeps the app color. The percent text changes only at 50 and 80.
-    private func legendPercentColor(_ share: QuotaParsing.PoolShare) -> Color {
-        usageLevelColor(
-            displayedPercent: Int(share.percent.rounded()),
-            unchanged: segmentColor(share.kind)
-        )
-    }
-
     private func segmentColor(_ kind: QuotaKind) -> Color {
         switch kind {
         case .grokBot: return Color(nsColor: .systemBlue)
@@ -617,6 +982,144 @@ private struct UltraUsageCard: View {
         case .otherModels: return Color(nsColor: .systemRed)
         default: return Color(nsColor: .systemGray)
         }
+    }
+}
+
+// MARK: - Multi-Window Plan Card (Claude, Google Gemini, Claude & GPT, ChatGPT, Copilot)
+
+private struct PlanUsageCard<Window: PlanWindowReading>: View {
+    let title: String
+    let windows: [Window]
+    let scale: Double
+    var connectLabel: String? = nil
+    var onConnect: (() -> Void)? = nil
+
+    private func points(_ original: CGFloat) -> CGFloat {
+        MenuMetrics.points(original, scale: scale)
+    }
+
+    private var hasAnyCurrentWindow: Bool {
+        let now = Date.now
+        return windows.contains { $0.isCurrent(at: now) }
+    }
+
+    private var isLoadingOnly: Bool {
+        !windows.isEmpty && windows.allSatisfy(\.isLoading)
+    }
+
+    var body: some View {
+        GlassPanel(
+            padding: points(MeterCardStyle.panelHorizontalPadding),
+            verticalPadding: points(MeterCardStyle.panelVerticalPadding)
+        ) {
+            VStack(alignment: .leading, spacing: points(MeterCardStyle.meterGroupSpacing)) {
+                if windows.isEmpty {
+                    cardTitle
+                }
+                ForEach(Array(windows.enumerated()), id: \.element.id) { index, window in
+                    meter(window, showsCardTitle: index == 0)
+                }
+                if !hasAnyCurrentWindow, !isLoadingOnly, let connectLabel, let onConnect {
+                    Button(connectLabel, action: onConnect)
+                        .font(MenuMetrics.font(12, scale: scale, weight: .semibold))
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(LiquidGlass.accent)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .top)
+        .accessibilityElement(children: .contain)
+    }
+
+    private var cardTitle: some View {
+        Text(title)
+            .font(MenuMetrics.font(17, scale: scale, weight: .semibold))
+            .foregroundStyle(LiquidGlass.textPrimary)
+            .lineLimit(1)
+            .minimumScaleFactor(0.8)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private func meter(_ window: Window, showsCardTitle: Bool) -> some View {
+        let now = Date.now
+        let pace = window.pace(at: now)
+        return VStack(alignment: .leading, spacing: points(MeterCardStyle.meterElementSpacing)) {
+            HStack(alignment: .bottom, spacing: points(6)) {
+                VStack(alignment: .leading, spacing: 0) {
+                    if showsCardTitle {
+                        cardTitle
+                    }
+                    Text(window.title)
+                        .font(MenuMetrics.font(11.5, scale: scale, weight: .semibold))
+                        .foregroundStyle(LiquidGlass.textPrimary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                Spacer(minLength: points(4))
+                if window.isCurrent(at: now) {
+                    VStack(alignment: .trailing, spacing: points(1)) {
+                        Text(window.usedText)
+                            .font(MenuMetrics.font(14, scale: scale, weight: .semibold, monospaced: true))
+                            .foregroundStyle(usageFillColor(displayedPercent: window.displayedPercent))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        if let pace {
+                            Text(pace.text)
+                                .font(MenuMetrics.font(14, scale: scale, weight: .semibold, monospaced: true))
+                                .foregroundStyle(subscriptionPaceColor(pace))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                        }
+                    }
+                }
+            }
+
+            if window.isCurrent(at: now) {
+                SegmentedAllowanceBar(
+                    segments: [
+                        SegmentedAllowanceBar.Segment(
+                            id: window.id,
+                            fraction: window.fillFraction,
+                            color: usageFillColor(displayedPercent: window.displayedPercent)
+                        ),
+                    ],
+                    height: points(MeterCardStyle.barHeight)
+                )
+                .frame(maxWidth: .infinity)
+                .accessibilityHidden(true)
+            } else {
+                Text(window.hint(at: now))
+                    .font(MenuMetrics.font(11, scale: scale))
+                    .foregroundStyle(LiquidGlass.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let line = window.resetLine(at: now) {
+                Text(line)
+                    .font(MenuMetrics.font(11, scale: scale))
+                    .foregroundStyle(LiquidGlass.textPrimary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityText(window, pace: pace, now: now))
+    }
+
+    private func accessibilityText(_ window: Window, pace: QuotaPace?, now: Date) -> String {
+        if window.isLoading {
+            return "\(title), \(window.title), loading"
+        }
+        guard window.isCurrent(at: now) else {
+            return "\(title), \(window.title), \(window.hint(at: now))"
+        }
+        var parts = ["\(title), \(window.title), \(window.usedText)"]
+        if let pace { parts.append(pace.text) }
+        if let line = window.resetLine(at: now) { parts.append(line) }
+        return parts.joined(separator: ", ")
     }
 }
 
@@ -654,8 +1157,6 @@ private struct SegmentedAllowanceBar: View {
     }
 }
 
-/// Subscription pace label. Green under, yellow on pace or slightly over,
-/// red when over by 5 or more.
 private func subscriptionPaceColor(_ pace: QuotaPace) -> Color {
     switch pace.colorBand {
     case .green: return Color(nsColor: .systemGreen)
@@ -672,7 +1173,6 @@ private func usageLevelColor(displayedPercent: Int, unchanged: Color) -> Color {
     }
 }
 
-/// Single Ultra Usage bar and the total "% used" label.
 private func usageFillColor(displayedPercent: Int) -> Color {
     switch UsageFillLevel.level(displayedPercent: displayedPercent) {
     case .green: return Color(nsColor: .systemGreen)

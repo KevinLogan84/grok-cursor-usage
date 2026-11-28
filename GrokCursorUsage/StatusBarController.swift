@@ -30,6 +30,71 @@ enum QuotaMenuBarSummary {
         }.joined(separator: "\n")
     }
 
+    @MainActor
+    static func display(for quotas: QuotaMonitor, now: Date = .now) -> Display {
+        let legacy = display(for: quotas.bars, activeKind: quotas.menuBarKind)
+        if legacy.fraction != nil {
+            return legacy
+        }
+        var candidates: [(badge: String, percent: Double, fraction: Double)] = []
+        if quotas.enabledServices.contains(.claude),
+           let peak = quotas.claudeWindows.filter({ $0.isCurrent(at: now) }).max(by: { $0.displayedPercent < $1.displayedPercent }) {
+            candidates.append((AIService.claude.shortBadge, Double(peak.displayedPercent), peak.fillFraction))
+        }
+        if quotas.enabledServices.contains(.gemini),
+           let peak = quotas.geminiWindows.filter({ $0.isCurrent(at: now) }).max(by: { $0.displayedPercent < $1.displayedPercent }) {
+            candidates.append((AIService.gemini.shortBadge, Double(peak.displayedPercent), peak.fillFraction))
+        }
+        if quotas.enabledServices.contains(.openai),
+           let peak = quotas.openaiWindows.filter({ $0.isCurrent(at: now) }).max(by: { $0.displayedPercent < $1.displayedPercent }) {
+            candidates.append((AIService.openai.shortBadge, Double(peak.displayedPercent), peak.fillFraction))
+        }
+        if quotas.enabledServices.contains(.copilot),
+           let peak = quotas.copilotWindows.filter({ $0.isCurrent(at: now) }).max(by: { $0.displayedPercent < $1.displayedPercent }) {
+            candidates.append((AIService.copilot.shortBadge, Double(peak.displayedPercent), peak.fillFraction))
+        }
+        if let best = candidates.max(by: { $0.percent < $1.percent }) {
+            return Display(label: best.badge, value: "\(Int(best.percent.rounded()))%", fraction: best.fraction)
+        }
+        return Display(label: "AI", value: "—", fraction: nil)
+    }
+
+    @MainActor
+    static func tooltip(for quotas: QuotaMonitor, now: Date = .now) -> String {
+        var lines: [String] = []
+        let barLines = tooltip(for: quotas.bars)
+        if !barLines.isEmpty {
+            lines.append(barLines)
+        }
+        if quotas.enabledServices.contains(.claude) {
+            for w in quotas.claudeWindows where w.isCurrent(at: now) {
+                let pace = w.pace(at: now).map { " · \($0.text)" } ?? ""
+                lines.append("\(quotas.claudeCardTitle) (\(w.title)) \(w.usedText)\(pace)")
+            }
+        }
+        if quotas.enabledServices.contains(.gemini) {
+            for section in GeminiUsageParsing.cardSections(from: quotas.geminiWindows) {
+                for w in section.windows where w.isCurrent(at: now) {
+                    let pace = w.pace(at: now).map { " · \($0.text)" } ?? ""
+                    lines.append("\(section.title) (\(w.title)) \(w.usedText)\(pace)")
+                }
+            }
+        }
+        if quotas.enabledServices.contains(.openai) {
+            for w in quotas.openaiWindows where w.isCurrent(at: now) {
+                let pace = w.pace(at: now).map { " · \($0.text)" } ?? ""
+                lines.append("\(quotas.openaiCardTitle) (\(w.title)) \(w.usedText)\(pace)")
+            }
+        }
+        if quotas.enabledServices.contains(.copilot) {
+            for w in quotas.copilotWindows where w.isCurrent(at: now) {
+                let pace = w.pace(at: now).map { " · \($0.text)" } ?? ""
+                lines.append("\(quotas.copilotCardTitle) (\(w.title)) \(w.usedText)\(pace)")
+            }
+        }
+        return lines.isEmpty ? "AI Usage Meter" : lines.joined(separator: "\n")
+    }
+
     private static func shortLabel(_ kind: QuotaKind) -> String {
         switch kind {
         case .cursorModels: "CUR"
@@ -86,9 +151,14 @@ final class StatusBarController {
     private func observeModel() {
         withObservationTracking {
             _ = model.quotas.bars
+            _ = model.quotas.claudeWindows
+            _ = model.quotas.geminiWindows
+            _ = model.quotas.openaiWindows
+            _ = model.quotas.copilotWindows
             _ = model.quotas.menuBarKind
             _ = model.quotas.isRefreshing
             _ = model.quotas.lastUpdated
+            _ = model.services.enabledServices
             _ = model.appearance.preference
             _ = model.appearance.systemScheme
             _ = model.appearance.interfaceScale
@@ -116,6 +186,10 @@ final class StatusBarController {
     private func configureStatusButton() {
         guard let button = statusItem.button else { return }
         button.imagePosition = .imageOnly
+        button.imageScaling = .scaleNone
+        button.imageHugsTitle = true
+        button.title = ""
+        button.appearsDisabled = false
         button.setButtonType(.momentaryPushIn)
         button.target = self
         button.action = #selector(toggleMenu(_:))
@@ -125,9 +199,9 @@ final class StatusBarController {
     private func refreshStatusItem() {
         configureStatusButton()
         guard let button = statusItem.button else { return }
-        let summary = QuotaMenuBarSummary.display(for: model.quotas.bars, activeKind: model.quotas.menuBarKind)
-        button.toolTip = QuotaMenuBarSummary.tooltip(for: model.quotas.bars)
-        button.setAccessibilityLabel("Grok and Cursor usage, \(summary.label) \(summary.value)")
+        let summary = QuotaMenuBarSummary.display(for: model.quotas)
+        button.toolTip = QuotaMenuBarSummary.tooltip(for: model.quotas)
+        button.setAccessibilityLabel("AI Usage Meter, \(summary.label) \(summary.value)")
         let appearance = button.effectiveAppearance
         let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         let key = StatusImageCacheKey(label: summary.label, value: summary.value, fraction: summary.fraction, isDark: isDark)
@@ -151,6 +225,7 @@ final class StatusBarController {
         closeMenu()
         let rootView = UsageMenuView(
             quotas: model.quotas,
+            services: model.services,
             launchAtLogin: model.launchAtLogin,
             appearance: model.appearance,
             notifier: model.notifier,
@@ -341,7 +416,7 @@ final class StatusBarController {
             backing: .buffered,
             defer: false
         )
-        window.title = "Grok & Cursor Usage"
+        window.title = "AI Usage Meter"
         window.isReleasedWhenClosed = false
         window.contentViewController = hosting
         LiquidGlass.applyChrome(to: window, appearance: model.appearance.resolvedNSAppearance)
@@ -385,8 +460,8 @@ final class StatusBarController {
         releaseNotesWindow = window
     }
 
-    private static let statusValueFontSize: CGFloat = 10.5
-    private static let statusLabelFontSize: CGFloat = 7.5
+    private static let statusValueFontSize: CGFloat = 11.0
+    private static let statusLabelFontSize: CGFloat = 8.0
     private static let statusImageHeight: CGFloat = 22
 
     private static func makeStatusImage(summary: QuotaMenuBarSummary.Display, appearance: NSAppearance) -> NSImage {
@@ -397,7 +472,7 @@ final class StatusBarController {
         let labelSize = label.size(withAttributes: [.font: labelFont, .kern: 0.2])
         let valueSize = value.size(withAttributes: [.font: valueFont])
         let bottomMargin: CGFloat = 1.5
-        let bandGap: CGFloat = 4
+        let bandGap: CGFloat = 3.5
         let dotDiameter: CGFloat = 6
         let dotGap: CGFloat = 3.5
         let width = ceil(max(valueSize.width, labelSize.width + dotGap + dotDiameter))

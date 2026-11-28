@@ -7,17 +7,50 @@ struct QuotaSnapshot: Codable, Equatable, Sendable {
     var bars: [SnapshotQuotaBar]
     /// Named shares of the weekly pool. Empty when the Mac had no such split.
     var poolShares: [QuotaParsing.PoolShare]
+    /// Enabled services on the Mac. Empty on snapshots published before v2.0.
+    var enabledServices: [AIService]
+    /// Claude 5-hour and weekly windows.
+    var claudeWindows: [ClaudeWindowReading]
+    var claudePlanTitle: String?
+    /// Google Gemini (and Claude & GPT) windows from Antigravity.
+    var geminiWindows: [GeminiWindowReading]
+    /// OpenAI / ChatGPT Codex windows.
+    var openaiWindows: [ServiceWindowReading]
+    var openaiPlanTitle: String?
+    /// GitHub Copilot monthly window.
+    var copilotWindows: [ServiceWindowReading]
+    var copilotPlanTitle: String?
+
+    var claudeCardTitle: String { claudePlanTitle ?? ClaudeUsageCopy.cardTitle }
+    var openaiCardTitle: String { openaiPlanTitle ?? OpenAIUsageCopy.cardTitle }
+    var copilotCardTitle: String { copilotPlanTitle ?? CopilotUsageCopy.cardTitle }
 
     init(
         version: Int,
         lastUpdated: Date,
         bars: [SnapshotQuotaBar],
-        poolShares: [QuotaParsing.PoolShare] = []
+        poolShares: [QuotaParsing.PoolShare] = [],
+        enabledServices: [AIService] = [],
+        claudeWindows: [ClaudeWindowReading] = [],
+        claudePlanTitle: String? = nil,
+        geminiWindows: [GeminiWindowReading] = [],
+        openaiWindows: [ServiceWindowReading] = [],
+        openaiPlanTitle: String? = nil,
+        copilotWindows: [ServiceWindowReading] = [],
+        copilotPlanTitle: String? = nil
     ) {
         self.version = version
         self.lastUpdated = lastUpdated
         self.bars = bars
         self.poolShares = poolShares
+        self.enabledServices = enabledServices
+        self.claudeWindows = claudeWindows
+        self.claudePlanTitle = claudePlanTitle
+        self.geminiWindows = geminiWindows
+        self.openaiWindows = openaiWindows
+        self.openaiPlanTitle = openaiPlanTitle
+        self.copilotWindows = copilotWindows
+        self.copilotPlanTitle = copilotPlanTitle
     }
 
     static let staleAfter: TimeInterval = 30 * 60
@@ -32,6 +65,11 @@ struct QuotaSnapshot: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case version, lastUpdated, bars, poolShares
+        case enabledServices
+        case claudeWindows, claudePlanTitle
+        case geminiWindows
+        case openaiWindows, openaiPlanTitle
+        case copilotWindows, copilotPlanTitle
     }
 
     init(from decoder: Decoder) throws {
@@ -40,6 +78,14 @@ struct QuotaSnapshot: Codable, Equatable, Sendable {
         lastUpdated = try container.decode(Date.self, forKey: .lastUpdated)
         bars = try container.decode([SnapshotQuotaBar].self, forKey: .bars)
         poolShares = try container.decodeIfPresent([QuotaParsing.PoolShare].self, forKey: .poolShares) ?? []
+        enabledServices = try container.decodeIfPresent([AIService].self, forKey: .enabledServices) ?? []
+        claudeWindows = try container.decodeIfPresent([ClaudeWindowReading].self, forKey: .claudeWindows) ?? []
+        claudePlanTitle = try container.decodeIfPresent(String.self, forKey: .claudePlanTitle)
+        geminiWindows = try container.decodeIfPresent([GeminiWindowReading].self, forKey: .geminiWindows) ?? []
+        openaiWindows = try container.decodeIfPresent([ServiceWindowReading].self, forKey: .openaiWindows) ?? []
+        openaiPlanTitle = try container.decodeIfPresent(String.self, forKey: .openaiPlanTitle)
+        copilotWindows = try container.decodeIfPresent([ServiceWindowReading].self, forKey: .copilotWindows) ?? []
+        copilotPlanTitle = try container.decodeIfPresent(String.self, forKey: .copilotPlanTitle)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -50,6 +96,24 @@ struct QuotaSnapshot: Codable, Equatable, Sendable {
         if !poolShares.isEmpty {
             try container.encode(poolShares, forKey: .poolShares)
         }
+        if !enabledServices.isEmpty {
+            try container.encode(enabledServices, forKey: .enabledServices)
+        }
+        if !claudeWindows.isEmpty {
+            try container.encode(claudeWindows, forKey: .claudeWindows)
+        }
+        try container.encodeIfPresent(claudePlanTitle, forKey: .claudePlanTitle)
+        if !geminiWindows.isEmpty {
+            try container.encode(geminiWindows, forKey: .geminiWindows)
+        }
+        if !openaiWindows.isEmpty {
+            try container.encode(openaiWindows, forKey: .openaiWindows)
+        }
+        try container.encodeIfPresent(openaiPlanTitle, forKey: .openaiPlanTitle)
+        if !copilotWindows.isEmpty {
+            try container.encode(copilotWindows, forKey: .copilotWindows)
+        }
+        try container.encodeIfPresent(copilotPlanTitle, forKey: .copilotPlanTitle)
     }
 }
 
@@ -199,7 +263,42 @@ enum QuotaSnapshotPublishPolicy {
             next: next.bars,
             order: QuotaKind.subscriptionCases
         )
+        outgoing.claudeWindows = mergeWindows(
+            previous: previous?.claudeWindows ?? [],
+            next: next.claudeWindows
+        )
+        outgoing.geminiWindows = mergeWindows(
+            previous: previous?.geminiWindows ?? [],
+            next: next.geminiWindows
+        )
+        outgoing.openaiWindows = mergeWindows(
+            previous: previous?.openaiWindows ?? [],
+            next: next.openaiWindows
+        )
+        outgoing.copilotWindows = mergeWindows(
+            previous: previous?.copilotWindows ?? [],
+            next: next.copilotWindows
+        )
         return outgoing
+    }
+
+    static func mergeWindows<Window: PlanWindowReading>(
+        previous: [Window],
+        next: [Window]
+    ) -> [Window] {
+        var orderedIDs: [String] = []
+        for window in next where !orderedIDs.contains(window.id) {
+            orderedIDs.append(window.id)
+        }
+        return orderedIDs.compactMap { id in
+            if let window = next.first(where: { $0.id == id }), !window.isLoading {
+                return window
+            }
+            if let window = previous.first(where: { $0.id == id }), !window.isLoading {
+                return window
+            }
+            return nil
+        }
     }
 
     /// A plan missing from `next` is gone. A loading placeholder keeps the last ready bar for that same plan.

@@ -46,6 +46,14 @@ final class QuotaSnapshotPublisher {
         withObservationTracking {
             _ = quotas.bars
             _ = quotas.poolShares
+            _ = quotas.claudeWindows
+            _ = quotas.claudePlanTitle
+            _ = quotas.geminiWindows
+            _ = quotas.openaiWindows
+            _ = quotas.openaiPlanTitle
+            _ = quotas.copilotWindows
+            _ = quotas.copilotPlanTitle
+            _ = quotas.enabledServices
             _ = quotas.lastUpdated
         } onChange: { [weak self] in
             Task { @MainActor in
@@ -69,7 +77,15 @@ final class QuotaSnapshotPublisher {
             version: 1,
             lastUpdated: .now,
             bars: quotas.bars.map(SnapshotQuotaBar.init),
-            poolShares: quotas.poolShares
+            poolShares: quotas.poolShares,
+            enabledServices: AIService.allCases.filter { quotas.enabledServices.contains($0) },
+            claudeWindows: quotas.claudeWindows,
+            claudePlanTitle: quotas.claudePlanTitle,
+            geminiWindows: quotas.geminiWindows,
+            openaiWindows: quotas.openaiWindows,
+            openaiPlanTitle: quotas.openaiPlanTitle,
+            copilotWindows: quotas.copilotWindows,
+            copilotPlanTitle: quotas.copilotPlanTitle
         )
         if !ignoreFirstWriteCap,
            QuotaSnapshotPublishPolicy.shouldWaitForFirstRefresh(

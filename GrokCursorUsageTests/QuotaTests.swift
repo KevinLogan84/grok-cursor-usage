@@ -3312,3 +3312,203 @@ private func hungCommandScript() throws -> URL {
     try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
     return url
 }
+
+@Suite struct MultiServiceTests {
+    @MainActor
+    @Test func serviceSelectionAutoDetectsAndPersists() {
+        let suite = "com.grokcursorusage.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = AIServiceSelectionStore(defaults: defaults, autoDetect: { [.grok, .claude] })
+        #expect(store.enabledServices == [.grok, .claude])
+        #expect(store.orderedEnabled == [.grok, .claude])
+
+        store.setEnabled(.cursor, true)
+        store.setEnabled(.claude, false)
+
+        let reloaded = AIServiceSelectionStore(defaults: defaults, autoDetect: { [.gemini] })
+        #expect(reloaded.enabledServices == [.grok, .cursor])
+    }
+
+    @MainActor
+    @Test func monitorPollsOnlyEnabledServices() async {
+        let suite = "com.grokcursorusage.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let services = AIServiceSelectionStore(defaults: defaults, autoDetect: { [.grok] })
+        let called = CallRecorder()
+        let sources = QuotaRefreshSources(
+            periodUsage: {
+                called.record("cursor")
+                return .noToken
+            },
+            sandUsage: {
+                called.record("sand")
+                return .noToken
+            },
+            grokBilling: {
+                called.record("grok")
+                return .usage(Data(#"{"config":{"creditUsagePercent":22,"currentPeriod":{"start":"2026-11-01T00:00:00Z","end":"2026-11-08T00:00:00Z"}}}"#.utf8))
+            },
+            hasGrokSession: { true },
+            claudeUsage: {
+                called.record("claude")
+                return .unavailable(ClaudeUsageCopy.signIn)
+            },
+            geminiUsage: {
+                called.record("gemini")
+                return .unavailable(GeminiUsageCopy.cliNotInstalled)
+            },
+            openaiUsage: {
+                called.record("openai")
+                return .unavailable(OpenAIUsageCopy.signIn)
+            },
+            copilotUsage: {
+                called.record("copilot")
+                return .unavailable(CopilotUsageCopy.signIn)
+            }
+        )
+        let monitor = QuotaMonitor(
+            defaults: defaults,
+            notifier: QuotaAlertNotifier(defaults: defaults),
+            sources: sources,
+            services: services
+        )
+        await monitor.refresh()
+
+        #expect(called.all() == ["grok"])
+        #expect(monitor.bars.map(\.kind) == [.superGrok])
+        #expect(monitor.claudeWindows.isEmpty)
+        #expect(monitor.geminiWindows.isEmpty)
+        #expect(monitor.openaiWindows.isEmpty)
+        #expect(monitor.copilotWindows.isEmpty)
+    }
+
+    @Test func claudeParsingReadsFiveHourAndWeeklyWindows() {
+        let now = QuotaParsing.parseISODate("2026-11-05T12:00:00Z")!
+        let json = Data("""
+        {
+            "five_hour": { "utilization": 34.8, "resets_at": "2026-11-05T15:00:00Z" },
+            "seven_day": { "utilization": 52.1, "resets_at": "2026-11-10T12:00:00Z" }
+        }
+        """.utf8)
+        let windows = ClaudeUsageParsing.windows(from: json, now: now)
+        #expect(windows.count == 2)
+        #expect(windows[0].displayedPercent == 34)
+        #expect(windows[1].displayedPercent == 52)
+        #expect(windows[0].isCurrent(at: now))
+        #expect(windows[1].isCurrent(at: now))
+    }
+
+    @Test func geminiParsingSplitsGeminiAndClaudeGPTCards() {
+        let now = QuotaParsing.parseISODate("2026-11-05T12:00:00Z")!
+        let json = Data("""
+        {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                { "window": "5h", "remaining_fraction": 0.75, "reset_time": "2026-11-05T16:00:00Z" },
+                                { "window": "weekly", "remaining_fraction": 0.90, "reset_time": "2026-11-11T12:00:00Z" }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                { "window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z" },
+                                { "window": "weekly", "remaining_fraction": 0.80, "reset_time": "2026-11-11T12:00:00Z" }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }
+        """.utf8)
+        let windows = GeminiUsageParsing.windows(from: json, now: now)
+        let sections = GeminiUsageParsing.cardSections(from: windows)
+        #expect(sections.count == 2)
+        #expect(sections[0].title == "Google Gemini")
+        #expect(sections[0].windows[0].displayedPercent == 25)
+        #expect(sections[1].title == "Claude & GPT")
+        #expect(sections[1].windows[0].displayedPercent == 0)
+        #expect(sections[1].windows[0].isCurrent(at: now))
+        #expect(sections[1].windows[0].pace(at: now) == .onPace)
+        #expect(sections[1].windows[0].resetLine(at: now) == GeminiUsageCopy.resetsAfterFirstUse)
+    }
+
+    @Test func openAIAndCopilotParsersDecodeUsage() {
+        let now = QuotaParsing.parseISODate("2026-11-05T12:00:00Z")!
+        let openaiData = Data("""
+        {
+            "plan_type": "plus",
+            "rate_limit": {
+                "primary_window": { "used_percent": 18, "limit_window_seconds": 18000, "reset_after_seconds": 10800 },
+                "secondary_window": { "used_percent": 41, "limit_window_seconds": 604800, "reset_after_seconds": 302400 }
+            }
+        }
+        """.utf8)
+        let openai = OpenAIUsageParsing.parse(from: openaiData, now: now)
+        #expect(openai.planTitle == "ChatGPT Plus")
+        #expect(openai.windows.count == 2)
+        #expect(openai.windows[0].displayedPercent == 18)
+        #expect(openai.windows[1].displayedPercent == 41)
+
+        let copilotData = Data("""
+        {
+            "copilot_plan": "pro",
+            "quota_reset_date_utc": "2026-12-01T00:00:00Z",
+            "quota_snapshots": {
+                "premium_interactions": { "percent_remaining": 72.5, "entitlement": 300, "remaining": 218 }
+            }
+        }
+        """.utf8)
+        let copilot = CopilotUsageParsing.parse(from: copilotData, now: now)
+        #expect(copilot.planTitle == "Copilot Pro")
+        #expect(copilot.windows.count == 1)
+        #expect(copilot.windows[0].displayedPercent == 28)
+    }
+
+    @Test func snapshotRoundTripsEnabledServicesAndWindows() throws {
+        let now = QuotaParsing.parseISODate("2026-11-05T12:00:00Z")!
+        let snapshot = QuotaSnapshot(
+            version: 1,
+            lastUpdated: now,
+            bars: [],
+            poolShares: [],
+            enabledServices: [.grok, .claude, .openai],
+            claudeWindows: ClaudeUsageParsing.unavailableWindows(ClaudeUsageCopy.signIn),
+            claudePlanTitle: "Claude Max",
+            geminiWindows: [],
+            openaiWindows: OpenAIUsageParsing.unavailableWindows(OpenAIUsageCopy.signIn),
+            openaiPlanTitle: "ChatGPT Pro",
+            copilotWindows: [],
+            copilotPlanTitle: nil
+        )
+        let encoded = try QuotaSnapshotCodec.encode(snapshot)
+        let decoded = try QuotaSnapshotCodec.decode(encoded)
+        #expect(decoded == snapshot)
+    }
+}
+
+private final class CallRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String] = []
+
+    func record(_ name: String) {
+        lock.lock()
+        entries.append(name)
+        lock.unlock()
+    }
+
+    func all() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries
+    }
+}

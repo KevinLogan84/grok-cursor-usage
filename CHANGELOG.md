@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0] - 2026-11-28
+
+### Added
+
+- Dynamic multi-service usage meter (**AI Usage Meter**): automatically detects signed-in AI services on first launch and shows only the subscriptions you actually use.
+- Support for **Claude** (5-hour and weekly limits via `Claude.app` or Claude Code CLI), **Google Gemini / Antigravity** (5-hour and weekly limits via `agy` CLI, plus separate **Claude & GPT** 2-bar card when present), **ChatGPT / Codex** (5-hour and weekly limits via Codex CLI), and **GitHub Copilot** (monthly premium requests via GitHub CLI / Copilot local auth), alongside **Grok** and **Cursor**.
+- New **Services** tab with live connection status pills (`Connected`, `Sign in`, `Setup`) and one-click connect helpers (Open App / Download, Run login command in Terminal, Copy command, Full Disk Access for Grok.app, Check Connection).
+- Uniform `MeterCardStyle` cards across macOS and the read-only iPhone viewer, with iCloud snapshot sync of enabled services and multi-window quotas.
+
+### Fixed
+
+- Menu bar status item renders 1:1 at Retina scale (`imageScaling = .scaleNone`) with crisp 8pt/11pt bold typography.
+- Updated README with a dedicated **No Data Collection, No Login — Why It Needs Local Access** section detailing every local credential read and why it is needed.
+
 ## [1.5] - 2026-11-04
 
 ### Changed
@@ -52,7 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Spike Alerts start over when a pool resets during the day. A drop in usage, or a new billing period, becomes the new baseline, so later climbs are not measured against the reading from before the reset.
 - Grok usage reads the installed grok CLI version when it can, and falls back to the built-in version when it cannot. If xAI rejects that version as outdated, the app tries once more with a newer version, or the Grok row tells you to run `grok update` and then Refresh.
 
-[Unreleased]: https://github.com/KevinLogan84/grok-cursor-usage/compare/v1.5...HEAD
+[Unreleased]: https://github.com/KevinLogan84/grok-cursor-usage/compare/v2.0...HEAD
+[2.0]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v2.0
 [1.5]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v1.5
 [1.4]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v1.4
 [1.3]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v1.3
