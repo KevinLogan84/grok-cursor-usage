@@ -664,6 +664,9 @@ struct UsageMenuView: View {
             return "Reading usage…"
         }
         guard let date = quotas.lastUpdated else { return "Waiting for the first read" }
+        if Date.now.timeIntervalSince(date) < 5 {
+            return "Updated just now"
+        }
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .short
         return "Updated \(formatter.localizedString(for: date, relativeTo: .now))"

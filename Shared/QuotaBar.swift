@@ -1106,21 +1106,20 @@ enum SubscriptionPlanName {
         return pretty.isEmpty ? "Grok Bot" : pretty
     }
 
-    /// True when `title` is a specific plan tier reported by the provider
-    /// (e.g. "SuperGrok", "Cursor Pro", "Grok Ultra") rather than a generic fallback.
+    /// True only for known clean consumer tier names (never internal labels like "Grok Bot Plan").
     static func isSpecificPlanTitle(_ title: String) -> Bool {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        let generic: Set<String> = [
-            "Grok",
-            "Grok Bot",
-            "Cursor",
-            "Cursor Auto",
-            "Cursor API",
-            "Cursor Models",
-            "Other Models",
+        let allowed: Set<String> = [
+            "SuperGrok",
+            "SuperGrok Heavy",
+            "Grok Ultra",
+            "Cursor Pro",
+            "Cursor Pro+",
+            "Cursor Ultra",
+            "Cursor Business",
+            "Cursor Enterprise",
         ]
-        return !generic.contains(trimmed)
+        return allowed.contains(trimmed)
     }
 
     /// Picks the dynamic card title for Grok / Cursor based on the provider's

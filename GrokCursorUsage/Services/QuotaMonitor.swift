@@ -113,8 +113,8 @@ final class QuotaMonitor {
         services?.enabledServices ?? [.grok, .cursor]
     }
 
-    /// How often a running app looks again, so the menu bar can follow the pool in use.
-    static let refreshInterval: TimeInterval = 60
+    /// How often a running app polls in the background (5 minutes avoids API rate limits).
+    static let refreshInterval: TimeInterval = 300
 
     private let defaults: UserDefaults
     private let notifier: QuotaAlertNotifier
@@ -616,7 +616,11 @@ final class QuotaMonitor {
                 claudeWindows = ClaudeUsageParsing.windows(from: data)
                 if let plan { claudePlanTitle = plan }
             case .unavailable(let message):
-                claudeWindows = ClaudeUsageParsing.unavailableWindows(message)
+                let keepPrevious = message == ClaudeUsageCopy.unreachable
+                    && claudeWindows.contains { $0.isCurrent(at: .now) }
+                if !keepPrevious {
+                    claudeWindows = ClaudeUsageParsing.unavailableWindows(message)
+                }
             }
         }
 
@@ -627,7 +631,11 @@ final class QuotaMonitor {
             case .payload(let data):
                 geminiWindows = GeminiUsageParsing.windows(from: data)
             case .unavailable(let message):
-                geminiWindows = GeminiUsageParsing.unavailableWindows(message)
+                let keepPrevious = message == GeminiUsageCopy.unreachable
+                    && geminiWindows.contains { $0.isCurrent(at: .now) }
+                if !keepPrevious {
+                    geminiWindows = GeminiUsageParsing.unavailableWindows(message)
+                }
             }
         }
 
@@ -641,7 +649,11 @@ final class QuotaMonitor {
                 openaiWindows = parsed.windows
                 if let plan = parsed.planTitle { openaiPlanTitle = plan }
             case .unavailable(let message):
-                openaiWindows = OpenAIUsageParsing.unavailableWindows(message)
+                let keepPrevious = message == OpenAIUsageCopy.unreachable
+                    && openaiWindows.contains { $0.isCurrent(at: .now) }
+                if !keepPrevious {
+                    openaiWindows = OpenAIUsageParsing.unavailableWindows(message)
+                }
             }
         }
 
@@ -655,7 +667,11 @@ final class QuotaMonitor {
                 copilotWindows = parsed.windows
                 if let plan = parsed.planTitle { copilotPlanTitle = plan }
             case .unavailable(let message):
-                copilotWindows = CopilotUsageParsing.unavailableWindows(message)
+                let keepPrevious = message == CopilotUsageCopy.unreachable
+                    && copilotWindows.contains { $0.isCurrent(at: .now) }
+                if !keepPrevious {
+                    copilotWindows = CopilotUsageParsing.unavailableWindows(message)
+                }
             }
         }
 
