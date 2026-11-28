@@ -1637,6 +1637,10 @@ enum ClaudeUsageCopy {
 
     static let fiveHourTitle = "5-hour"
     static let weeklyTitle = "Weekly"
+    static let geminiFiveHourTitle = "Gemini · 5-hour"
+    static let geminiWeeklyTitle = "Gemini · Weekly"
+    static let claudeGPTFiveHourTitle = "Claude & GPT · 5-hour"
+    static let claudeGPTWeeklyTitle = "Claude & GPT · Weekly"
     static let fiveHourMissing = "No 5-hour window from Claude"
     static let weeklyMissing = "No weekly window from Claude"
     static let signIn = "Open Claude once or sign in to Claude Code so this Mac can read usage"
@@ -1811,6 +1815,10 @@ enum GeminiUsageCopy {
     static let claudeGPTCardTitle = "Claude & GPT"
     static let fiveHourTitle = "5-hour"
     static let weeklyTitle = "Weekly"
+    static let geminiFiveHourTitle = "Gemini · 5-hour"
+    static let geminiWeeklyTitle = "Gemini · Weekly"
+    static let claudeGPTFiveHourTitle = "Claude & GPT · 5-hour"
+    static let claudeGPTWeeklyTitle = "Claude & GPT · Weekly"
     static let resetsAfterFirstUse = "Resets after first use"
     static let windowReset = "Window reset. New usage shows after the next refresh."
     static let fiveHourMissing = "No 5-hour window from Google Gemini"
@@ -1850,38 +1858,35 @@ enum GeminiUsageParsing {
 
     static func cardSections(from windows: [GeminiWindowReading]) -> [PlanCardSection] {
         guard !windows.isEmpty else { return [] }
-        let gemini = windows
-            .filter { !$0.id.hasPrefix("gemini-3p-") }
-            .map(normalizedWindowTitle)
-        let claudeGPT = windows
-            .filter { $0.id.hasPrefix("gemini-3p-") }
-            .map(normalizedWindowTitle)
-        var sections: [PlanCardSection] = []
-        if !gemini.isEmpty {
-            sections.append(PlanCardSection(
+        let hasThirdParty = windows.contains { $0.id.hasPrefix("gemini-3p-") }
+        let normalized = windows.map { reading -> GeminiWindowReading in
+            var copy = reading
+            if hasThirdParty {
+                if copy.id == "gemini-5h" {
+                    copy.title = GeminiUsageCopy.geminiFiveHourTitle
+                } else if copy.id == "gemini-weekly" {
+                    copy.title = GeminiUsageCopy.geminiWeeklyTitle
+                } else if copy.id == "gemini-3p-5h" {
+                    copy.title = GeminiUsageCopy.claudeGPTFiveHourTitle
+                } else if copy.id == "gemini-3p-weekly" {
+                    copy.title = GeminiUsageCopy.claudeGPTWeeklyTitle
+                }
+            } else {
+                if copy.id.hasSuffix("-5h") {
+                    copy.title = GeminiUsageCopy.fiveHourTitle
+                } else if copy.id.hasSuffix("-weekly") {
+                    copy.title = GeminiUsageCopy.weeklyTitle
+                }
+            }
+            return copy
+        }
+        return [
+            PlanCardSection(
                 id: "google-gemini",
                 title: GeminiUsageCopy.cardTitle,
-                windows: gemini
-            ))
-        }
-        if !claudeGPT.isEmpty {
-            sections.append(PlanCardSection(
-                id: "claude-gpt",
-                title: GeminiUsageCopy.claudeGPTCardTitle,
-                windows: claudeGPT
-            ))
-        }
-        return sections
-    }
-
-    private static func normalizedWindowTitle(_ reading: GeminiWindowReading) -> GeminiWindowReading {
-        var copy = reading
-        if copy.id.hasSuffix("-5h") {
-            copy.title = GeminiUsageCopy.fiveHourTitle
-        } else if copy.id.hasSuffix("-weekly") {
-            copy.title = GeminiUsageCopy.weeklyTitle
-        }
-        return copy
+                windows: normalized
+            ),
+        ]
     }
 
     static func windows(from data: Data, now: Date = .now) -> [GeminiWindowReading] {
@@ -2184,6 +2189,10 @@ enum OpenAIUsageCopy {
     static let cardTitle = "OpenAI"
     static let fiveHourTitle = "5-hour"
     static let weeklyTitle = "Weekly"
+    static let geminiFiveHourTitle = "Gemini · 5-hour"
+    static let geminiWeeklyTitle = "Gemini · Weekly"
+    static let claudeGPTFiveHourTitle = "Claude & GPT · 5-hour"
+    static let claudeGPTWeeklyTitle = "Claude & GPT · Weekly"
     static let signIn = "Run codex login in Terminal so this Mac can read ChatGPT usage"
     static let expired = "Codex sign-in expired — run codex login to refresh"
     static let unreachable = "Couldn't reach ChatGPT usage"

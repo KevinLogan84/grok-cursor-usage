@@ -3432,14 +3432,16 @@ private func hungCommandScript() throws -> URL {
         """.utf8)
         let windows = GeminiUsageParsing.windows(from: json, now: now)
         let sections = GeminiUsageParsing.cardSections(from: windows)
-        #expect(sections.count == 2)
+        #expect(sections.count == 1)
         #expect(sections[0].title == "Gemini")
+        #expect(sections[0].windows.count == 4)
+        #expect(sections[0].windows[0].title == "Gemini · 5-hour")
         #expect(sections[0].windows[0].displayedPercent == 25)
-        #expect(sections[1].title == "Claude & GPT")
-        #expect(sections[1].windows[0].displayedPercent == 0)
-        #expect(sections[1].windows[0].isCurrent(at: now))
-        #expect(sections[1].windows[0].pace(at: now) == .onPace)
-        #expect(sections[1].windows[0].resetLine(at: now) == GeminiUsageCopy.resetsAfterFirstUse)
+        #expect(sections[0].windows[2].title == "Claude & GPT · 5-hour")
+        #expect(sections[0].windows[2].displayedPercent == 0)
+        #expect(sections[0].windows[2].isCurrent(at: now))
+        #expect(sections[0].windows[2].pace(at: now) == .onPace)
+        #expect(sections[0].windows[2].resetLine(at: now) == GeminiUsageCopy.resetsAfterFirstUse)
     }
 
     @Test func openAIAndCopilotParsersDecodeUsage() {
