@@ -21,7 +21,7 @@ enum FeedbackMail {
     }
 
     static let address = "kevinlogan@mail.grokbot.com"
-    static let subject = "Grok & Cursor Usage feedback"
+    static let subject = "AI Usage Meter feedback"
     static let buttonTitle = "Send Feedback"
     static let buttonHint = "Opens a mail draft. Nothing is sent until you send it."
     static let copyAddressButtonTitle = "Copy Address"

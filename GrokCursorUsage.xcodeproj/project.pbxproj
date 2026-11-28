@@ -56,8 +56,8 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
-		B00000000000000000000005 /* Grok & Cursor Usage.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Grok & Cursor Usage.app"; sourceTree = BUILT_PRODUCTS_DIR; };
-		B00000000000000000000006 /* Grok & Cursor Usage.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Grok & Cursor Usage.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		B00000000000000000000005 /* AI Usage Meter.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "AI Usage Meter.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		B00000000000000000000006 /* AI Usage Meter.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "AI Usage Meter.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		B00000000000000000000007 /* GrokCursorUsageTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = GrokCursorUsageTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		B00000000000000000000016 /* GrokCursorUsageApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GrokCursorUsageApp.swift; sourceTree = "<group>"; };
 		B00000000000000000000018 /* StatusBarController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StatusBarController.swift; sourceTree = "<group>"; };
@@ -209,8 +209,8 @@
 		B00000000000000000000014 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				B00000000000000000000005 /* Grok & Cursor Usage.app */,
-				B00000000000000000000006 /* Grok & Cursor Usage.app */,
+				B00000000000000000000005 /* AI Usage Meter.app */,
+				B00000000000000000000006 /* AI Usage Meter.app */,
 				B00000000000000000000007 /* GrokCursorUsageTests.xctest */,
 			);
 			name = Products;
@@ -244,8 +244,8 @@
 			dependencies = (
 			);
 			name = GrokCursorUsage;
-			productName = "Grok & Cursor Usage";
-			productReference = B00000000000000000000005 /* Grok & Cursor Usage.app */;
+			productName = "AI Usage Meter";
+			productReference = B00000000000000000000005 /* AI Usage Meter.app */;
 			productType = "com.apple.product-type.application";
 		};
 		B00000000000000000000002 /* GrokCursorUsageIOS */ = {
@@ -261,8 +261,8 @@
 			dependencies = (
 			);
 			name = GrokCursorUsageIOS;
-			productName = "Grok & Cursor Usage";
-			productReference = B00000000000000000000006 /* Grok & Cursor Usage.app */;
+			productName = "AI Usage Meter";
+			productReference = B00000000000000000000006 /* AI Usage Meter.app */;
 			productType = "com.apple.product-type.application";
 		};
 		B00000000000000000000003 /* GrokCursorUsageTests */ = {
@@ -468,7 +468,7 @@
 				MARKETING_VERSION = 2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.grokcursorusage.app;
 				PRODUCT_MODULE_NAME = GrokCursorUsage;
-				PRODUCT_NAME = "Grok & Cursor Usage";
+				PRODUCT_NAME = "AI Usage Meter";
 				SDKROOT = macosx;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_STRICT_CONCURRENCY = complete;
@@ -496,7 +496,7 @@
 				MARKETING_VERSION = 2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.grokcursorusage.app;
 				PRODUCT_MODULE_NAME = GrokCursorUsage;
-				PRODUCT_NAME = "Grok & Cursor Usage";
+				PRODUCT_NAME = "AI Usage Meter";
 				SDKROOT = macosx;
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_STRICT_CONCURRENCY = complete;
@@ -523,7 +523,7 @@
 				MARKETING_VERSION = 2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.grokcursorusage.ios;
 				PRODUCT_MODULE_NAME = GrokCursorUsageIOS;
-				PRODUCT_NAME = "Grok & Cursor Usage";
+				PRODUCT_NAME = "AI Usage Meter";
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
@@ -553,7 +553,7 @@
 				MARKETING_VERSION = 2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.grokcursorusage.ios;
 				PRODUCT_MODULE_NAME = GrokCursorUsageIOS;
-				PRODUCT_NAME = "Grok & Cursor Usage";
+				PRODUCT_NAME = "AI Usage Meter";
 				SDKROOT = iphoneos;
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
 				SUPPORTS_MACCATALYST = NO;
@@ -579,7 +579,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_VERSION = 6.0;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Grok & Cursor Usage.app/Contents/MacOS/Grok & Cursor Usage";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/AI Usage Meter.app/Contents/MacOS/AI Usage Meter";
 			};
 			name = Debug;
 		};
@@ -598,7 +598,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_VERSION = 6.0;
-				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/Grok & Cursor Usage.app/Contents/MacOS/Grok & Cursor Usage";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/AI Usage Meter.app/Contents/MacOS/AI Usage Meter";
 			};
 			name = Release;
 		};

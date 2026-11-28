@@ -50,9 +50,9 @@ AI providers like Cursor, Anthropic, xAI, Google, OpenAI, and GitHub do not offe
 
 The Mac app is a Developer ID–signed, Apple-notarized download on [GitHub Releases](https://github.com/KevinLogan84/grok-cursor-usage/releases/latest).
 
-1. Download [Grok-Cursor-Usage-macOS.zip](https://github.com/KevinLogan84/grok-cursor-usage/releases/latest/download/Grok-Cursor-Usage-macOS.zip).
+1. Download [AI-Usage-Meter-macOS.zip](https://github.com/KevinLogan84/grok-cursor-usage/releases/latest/download/AI-Usage-Meter-macOS.zip).
 2. Unzip it.
-3. Drag the app to `/Applications`.
+3. Drag **AI Usage Meter.app** to `/Applications`.
 4. Open it. Look in the menu bar for the two-line usage item (there is no Dock icon).
 5. Click it to see your detected subscriptions, or open the **Services** tab to add or connect more AI services.
 6. Turn on **Open at Login** in the **Settings** tab.

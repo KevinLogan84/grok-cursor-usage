@@ -25,7 +25,7 @@ enum AppUpdateCheckResult: Equatable, Sendable {
 enum AppUpdate {
     static let owner = "KevinLogan84"
     static let repo = "grok-cursor-usage"
-    static let zipAssetName = "Grok-Cursor-Usage-macOS.zip"
+    static let zipAssetName = "AI-Usage-Meter-macOS.zip"
     static let userAgent = "GrokCursorUsage"
     static let checkInterval: TimeInterval = 24 * 60 * 60
 

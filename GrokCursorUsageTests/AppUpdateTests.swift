@@ -67,13 +67,13 @@ struct AppUpdateTests {
             html: "https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v1.2",
             assets: [
                 ("notes.txt", "https://example.com/notes.txt"),
-                ("Grok-Cursor-Usage-macOS.zip", "https://github.com/KevinLogan84/grok-cursor-usage/releases/download/v1.2/Grok-Cursor-Usage-macOS.zip")
+                ("AI-Usage-Meter-macOS.zip", "https://github.com/KevinLogan84/grok-cursor-usage/releases/download/v1.2/AI-Usage-Meter-macOS.zip")
             ]
         )))
         #expect(notice == AppUpdateNotice(
             tagName: "v1.2",
             notes: "Hello from the release.\n",
-            downloadURL: URL(string: "https://github.com/KevinLogan84/grok-cursor-usage/releases/download/v1.2/Grok-Cursor-Usage-macOS.zip")!
+            downloadURL: URL(string: "https://github.com/KevinLogan84/grok-cursor-usage/releases/download/v1.2/AI-Usage-Meter-macOS.zip")!
         ))
         #expect(notice.versionLabel == "v1.2")
         #expect(!notice.notes.contains("someone"))
@@ -113,7 +113,7 @@ struct AppUpdateTests {
             tag: "v1.2",
             body: "What’s new",
             html: "https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v1.2",
-            assets: [("Grok-Cursor-Usage-macOS.zip", "https://github.com/KevinLogan84/grok-cursor-usage/releases/download/v1.2/Grok-Cursor-Usage-macOS.zip")]
+            assets: [("AI-Usage-Meter-macOS.zip", "https://github.com/KevinLogan84/grok-cursor-usage/releases/download/v1.2/AI-Usage-Meter-macOS.zip")]
         )
         let available = AppUpdate.interpret(currentVersion: "1.1", statusCode: 200, data: newer)
         guard case .available(let notice) = available else {

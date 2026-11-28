@@ -15,7 +15,7 @@ struct FeedbackMailTests {
         #expect(raw.hasPrefix("mailto:\(FeedbackMail.address)?"))
         #expect(raw.components(separatedBy: FeedbackMail.address).count == 2)
         #expect(queryNames(url) == ["subject", "body"])
-        #expect(queryValue(url, "subject") == "Grok & Cursor Usage feedback")
+        #expect(queryValue(url, "subject") == "AI Usage Meter feedback")
     }
 
     @Test
@@ -28,7 +28,7 @@ struct FeedbackMailTests {
             systemLine: systemLine
         ))
         let raw = url.absoluteString
-        #expect(raw.contains("subject=Grok%20%26%20Cursor%20Usage%20feedback"))
+        #expect(raw.contains("subject=AI%20Usage%20Meter%20feedback"))
         #expect(raw.contains("%0A"))
         #expect(raw.contains("%26"))
         #expect(!raw.contains(" "))

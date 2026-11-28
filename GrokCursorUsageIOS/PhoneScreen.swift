@@ -226,7 +226,7 @@ struct PhoneScreen: View {
                     .font(.title2)
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                Text("Open Grok & Cursor Usage on the Mac while this iPhone is signed into the same iCloud account")
+                Text("Open AI Usage Meter on the Mac while this iPhone is signed into the same iCloud account")
                     .font(.body)
                     .foregroundStyle(.primary)
                     .fixedSize(horizontal: false, vertical: true)

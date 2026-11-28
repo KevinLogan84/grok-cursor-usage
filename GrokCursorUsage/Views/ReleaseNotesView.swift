@@ -40,7 +40,7 @@ struct ReleaseNotesView: View {
                 }
                 .glassProminentButton(compact: true)
                 .accessibilityHint("Opens the download in your browser. The app does not install it.")
-                Text("Opens the new copy. Quit the app, then replace Grok & Cursor Usage.app in /Applications. The app does not install it for you.")
+                Text("Opens the new copy. Quit the app, then replace AI Usage Meter.app in /Applications. The app does not install it for you.")
                     .font(MenuMetrics.font(13, scale: scale))
                     .foregroundStyle(LiquidGlass.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
