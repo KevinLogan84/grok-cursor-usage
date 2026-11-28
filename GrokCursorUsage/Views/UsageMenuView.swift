@@ -700,22 +700,11 @@ private struct GrokCursorCard: View {
     }
 
     private var cardTitle: String {
-        if grokEnabled && cursorEnabled {
-            return GrokUltraCopy.cardTitle
-        }
-        if grokEnabled {
-            if let ready = bars.first(where: { $0.kind == .superGrok && $0.isReady }) {
-                return ready.title
-            }
-            return "Grok"
-        }
-        if let ready = bars.first(where: { $0.kind == .grokBot && $0.isReady }) {
-            return ready.title == "Grok Bot" ? GrokUltraCopy.cardTitle : ready.title
-        }
-        if let ready = bars.first(where: { ($0.kind == .cursorModels || $0.kind == .otherModels) && $0.isReady }) {
-            return ready.title
-        }
-        return "Cursor"
+        SubscriptionPlanName.dynamicGrokCursorTitle(
+            readyTitles: readySamples.map { ($0.kind, $0.bar.title) },
+            grokEnabled: grokEnabled,
+            cursorEnabled: cursorEnabled
+        )
     }
 
     private var readySamples: [(kind: QuotaKind, bar: QuotaBar)] {

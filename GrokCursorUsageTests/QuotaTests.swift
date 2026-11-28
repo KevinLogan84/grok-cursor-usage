@@ -3433,7 +3433,7 @@ private func hungCommandScript() throws -> URL {
         let windows = GeminiUsageParsing.windows(from: json, now: now)
         let sections = GeminiUsageParsing.cardSections(from: windows)
         #expect(sections.count == 2)
-        #expect(sections[0].title == "Google Gemini")
+        #expect(sections[0].title == "Gemini")
         #expect(sections[0].windows[0].displayedPercent == 25)
         #expect(sections[1].title == "Claude & GPT")
         #expect(sections[1].windows[0].displayedPercent == 0)
@@ -3493,6 +3493,33 @@ private func hungCommandScript() throws -> URL {
         let encoded = try QuotaSnapshotCodec.encode(snapshot)
         let decoded = try QuotaSnapshotCodec.decode(encoded)
         #expect(decoded == snapshot)
+    }
+
+    @Test func dynamicCardTitlesFollowProviderTierOrFallbackToServiceName() {
+        #expect(
+            SubscriptionPlanName.dynamicGrokCursorTitle(
+                readyTitles: [(.superGrok, "SuperGrok"), (.cursorModels, "Cursor Auto")],
+                grokEnabled: true,
+                cursorEnabled: true
+            ) == "SuperGrok"
+        )
+        #expect(
+            SubscriptionPlanName.dynamicGrokCursorTitle(
+                readyTitles: [(.cursorModels, "Cursor Auto")],
+                grokEnabled: true,
+                cursorEnabled: true
+            ) == "Grok & Cursor"
+        )
+        #expect(
+            SubscriptionPlanName.dynamicGrokCursorTitle(
+                readyTitles: [(.superGrok, "Grok")],
+                grokEnabled: true,
+                cursorEnabled: false
+            ) == "Grok"
+        )
+        #expect(ClaudeUsageCopy.cardTitle == "Claude")
+        #expect(GeminiUsageCopy.cardTitle == "Gemini")
+        #expect(OpenAIUsageCopy.cardTitle == "OpenAI")
     }
 }
 

@@ -1098,8 +1098,51 @@ enum SubscriptionPlanName {
     }
 
     static func grokBotDisplay(_ raw: String) -> String {
+        let key = normalized(raw)
+        if key.contains("supergrok"), key.contains("heavy") { return "SuperGrok Heavy" }
+        if key.contains("supergrok") || key == "super" { return "SuperGrok" }
+        if key.contains("ultra") { return "Grok Ultra" }
         let pretty = prettify(raw)
         return pretty.isEmpty ? "Grok Bot" : pretty
+    }
+
+    /// True when `title` is a specific plan tier reported by the provider
+    /// (e.g. "SuperGrok", "Cursor Pro", "Grok Ultra") rather than a generic fallback.
+    static func isSpecificPlanTitle(_ title: String) -> Bool {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let generic: Set<String> = [
+            "Grok",
+            "Grok Bot",
+            "Cursor",
+            "Cursor Auto",
+            "Cursor API",
+            "Cursor Models",
+            "Other Models",
+        ]
+        return !generic.contains(trimmed)
+    }
+
+    /// Picks the dynamic card title for Grok / Cursor based on the provider's
+    /// reported plan tier, never hardcoding "Grok Ultra".
+    static func dynamicGrokCursorTitle(
+        readyTitles: [(kind: QuotaKind, title: String)],
+        grokEnabled: Bool,
+        cursorEnabled: Bool
+    ) -> String {
+        let priority: [QuotaKind] = [.superGrok, .grokBot, .cursorModels, .otherModels]
+        for kind in priority {
+            if let match = readyTitles.first(where: { $0.kind == kind && isSpecificPlanTitle($0.title) }) {
+                return match.title
+            }
+        }
+        if grokEnabled && cursorEnabled {
+            return "Grok & Cursor"
+        }
+        if grokEnabled {
+            return "Grok"
+        }
+        return "Cursor"
     }
 
     static func namedString(in root: [String: Any], keys: [String]) -> String? {
@@ -1580,7 +1623,7 @@ struct ClaudeWindowReading: Codable, Equatable, Sendable, Identifiable, PlanWind
 }
 
 enum ClaudeUsageCopy {
-    static let cardTitle = "Claude Pro"
+    static let cardTitle = "Claude"
     static let windowReset = "Window reset. New usage shows after the next refresh."
     static let keychainWaiting = "Waiting for Keychain access to “Claude Safe Storage”"
 
@@ -1765,7 +1808,7 @@ struct GeminiWindowReading: Codable, Equatable, Sendable, Identifiable, PlanWind
 }
 
 enum GeminiUsageCopy {
-    static let cardTitle = "Google Gemini"
+    static let cardTitle = "Gemini"
     static let claudeGPTCardTitle = "Claude & GPT"
     static let fiveHourTitle = "5-hour"
     static let weeklyTitle = "Weekly"
@@ -2139,7 +2182,7 @@ struct ServiceWindowReading: Codable, Equatable, Sendable, Identifiable, PlanWin
 }
 
 enum OpenAIUsageCopy {
-    static let cardTitle = "ChatGPT / Codex"
+    static let cardTitle = "OpenAI"
     static let fiveHourTitle = "5-hour"
     static let weeklyTitle = "Weekly"
     static let signIn = "Run codex login in Terminal so this Mac can read ChatGPT usage"

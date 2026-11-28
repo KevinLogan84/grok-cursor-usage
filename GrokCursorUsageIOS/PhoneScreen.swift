@@ -274,6 +274,8 @@ struct PhoneScreen: View {
         UltraUsagePhoneCard(
             bars: snapshot.bars,
             poolShares: snapshot.poolShares,
+            grokEnabled: snapshot.enabledServices.isEmpty || snapshot.enabledServices.contains(.grok),
+            cursorEnabled: snapshot.enabledServices.isEmpty || snapshot.enabledServices.contains(.cursor),
             now: now
         )
     }
@@ -377,6 +379,8 @@ private struct PlanUsagePhoneCard<Window: PlanWindowReading>: View {
 private struct UltraUsagePhoneCard: View {
     var bars: [SnapshotQuotaBar]
     var poolShares: [QuotaParsing.PoolShare]
+    var grokEnabled: Bool = true
+    var cursorEnabled: Bool = true
     var now: Date
 
     /// Blue, yellow, red. Grok is a meter of the same total, not a fourth share.
@@ -384,10 +388,18 @@ private struct UltraUsagePhoneCard: View {
     /// Ready readings that can set the total, including Grok.
     private static let allowanceOrder: [QuotaKind] = [.grokBot, .cursorModels, .otherModels, .superGrok]
 
+    private var cardTitle: String {
+        SubscriptionPlanName.dynamicGrokCursorTitle(
+            readyTitles: readySamples.map { ($0.kind, $0.label) },
+            grokEnabled: grokEnabled,
+            cursorEnabled: cursorEnabled
+        )
+    }
+
     var body: some View {
         ViewerGlassCard {
             VStack(alignment: .leading, spacing: 14) {
-                Text("Ultra Usage")
+                Text(cardTitle)
                     .font(.title2.weight(.semibold))
                     .foregroundStyle(.primary)
                     .accessibilityAddTraits(.isHeader)
