@@ -413,7 +413,7 @@ private struct UltraUsagePhoneCard: View {
                     }
                 }
 
-                if !unavailableNotes.isEmpty {
+                if combined == nil, !unavailableNotes.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(unavailableNotes, id: \.self) { note in
                             Text(note)
