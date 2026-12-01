@@ -2522,10 +2522,11 @@ struct QuotaTests {
         }
         let justStarted = QuotaParsing.combinedAllowance(zeros, now: early)
         #expect(justStarted?.usedPercent == 0)
-        #expect(justStarted?.pace == .under(1))
+        #expect(justStarted?.pace == .onPace)
 
+        let weekEnd = start.addingTimeInterval(7 * 24 * 60 * 60)
         let earlyTen = QuotaParsing.combinedAllowance(
-            [QuotaParsing.AllowanceSample(usedPercent: 10, start: start, end: end)],
+            [QuotaParsing.AllowanceSample(usedPercent: 10, start: start, end: weekEnd)],
             now: start.addingTimeInterval(65 * 60)
         )
         #expect(earlyTen?.pace == .over(9))
