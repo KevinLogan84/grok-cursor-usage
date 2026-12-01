@@ -961,7 +961,7 @@ private struct GrokCursorCard: View {
     private func legendTitle(_ kind: QuotaKind) -> String {
         switch kind {
         case .grokBot: return "Grok Bot"
-        case .cursorModels: return "Cursor"
+        case .cursorModels: return "Grok Build"
         case .otherModels: return "Other"
         default: return kind.title
         }

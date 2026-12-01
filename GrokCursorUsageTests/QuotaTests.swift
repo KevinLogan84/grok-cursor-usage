@@ -3510,7 +3510,14 @@ private func hungCommandScript() throws -> URL {
                 readyTitles: [(.cursorModels, "Cursor Auto")],
                 grokEnabled: true,
                 cursorEnabled: true
-            ) == "Grok & Cursor"
+            ) == "Grok Build"
+        )
+        #expect(
+            SubscriptionPlanName.dynamicGrokCursorTitle(
+                readyTitles: [(.cursorModels, "Cursor Pro")],
+                grokEnabled: false,
+                cursorEnabled: true
+            ) == "Grok Build Pro"
         )
         #expect(
             SubscriptionPlanName.dynamicGrokCursorTitle(

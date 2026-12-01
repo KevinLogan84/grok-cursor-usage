@@ -106,18 +106,30 @@ enum CursorStateStore {
     static func stateDatabase(
         userHome: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> URL {
-        userHome.appendingPathComponent(
+        let grokBuild = userHome.appendingPathComponent(
+            "Library/Application Support/Grok Build/User/globalStorage/state.vscdb"
+        )
+        if FileManager.default.fileExists(atPath: grokBuild.path) {
+            return grokBuild
+        }
+        return userHome.appendingPathComponent(
             "Library/Application Support/Cursor/User/globalStorage/state.vscdb"
         )
     }
 
-    /// Cursor's electron state file, beside `state.vscdb`. Holds
+    /// Grok Build / Cursor's electron state file, beside `state.vscdb`. Holds
     /// `telemetry.machineId` and `telemetry.macMachineId`. It is not the
     /// access token and it is not the Keychain.
     static func storageJSON(
         userHome: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> URL {
-        userHome.appendingPathComponent(
+        let grokBuild = userHome.appendingPathComponent(
+            "Library/Application Support/Grok Build/User/globalStorage/storage.json"
+        )
+        if FileManager.default.fileExists(atPath: grokBuild.path) {
+            return grokBuild
+        }
+        return userHome.appendingPathComponent(
             "Library/Application Support/Cursor/User/globalStorage/storage.json"
         )
     }
@@ -126,6 +138,10 @@ enum CursorStateStore {
         userHome: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> [URL] {
         [
+            URL(fileURLWithPath: "/Applications/Grok Build.app/Contents/Resources/app/product.json"),
+            userHome.appendingPathComponent(
+                "Applications/Grok Build.app/Contents/Resources/app/product.json"
+            ),
             URL(fileURLWithPath: "/Applications/Cursor.app/Contents/Resources/app/product.json"),
             userHome.appendingPathComponent(
                 "Applications/Cursor.app/Contents/Resources/app/product.json"

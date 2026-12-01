@@ -97,7 +97,7 @@ enum QuotaMenuBarSummary {
 
     private static func shortLabel(_ kind: QuotaKind) -> String {
         switch kind {
-        case .cursorModels: "CUR"
+        case .cursorModels: "BLD"
         case .otherModels: "API"
         case .superGrok: "GRK"
         case .grokBot: "BOT"

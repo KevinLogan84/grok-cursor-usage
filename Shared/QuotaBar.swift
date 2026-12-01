@@ -1113,6 +1113,11 @@ enum SubscriptionPlanName {
             "SuperGrok",
             "SuperGrok Heavy",
             "Grok Ultra",
+            "Grok Build Pro",
+            "Grok Build Pro+",
+            "Grok Build Ultra",
+            "Grok Build Business",
+            "Grok Build Enterprise",
             "Cursor Pro",
             "Cursor Pro+",
             "Cursor Ultra",
@@ -1122,7 +1127,7 @@ enum SubscriptionPlanName {
         return allowed.contains(trimmed)
     }
 
-    /// Picks the dynamic card title for Grok / Cursor based on the provider's
+    /// Picks the dynamic card title for Grok / Grok Build based on the provider's
     /// reported plan tier, never hardcoding "Grok Ultra".
     static func dynamicGrokCursorTitle(
         readyTitles: [(kind: QuotaKind, title: String)],
@@ -1132,16 +1137,16 @@ enum SubscriptionPlanName {
         let priority: [QuotaKind] = [.superGrok, .grokBot, .cursorModels, .otherModels]
         for kind in priority {
             if let match = readyTitles.first(where: { $0.kind == kind && isSpecificPlanTitle($0.title) }) {
+                if match.title.hasPrefix("Cursor ") {
+                    return "Grok Build " + match.title.dropFirst("Cursor ".count)
+                }
                 return match.title
             }
         }
-        if grokEnabled && cursorEnabled {
-            return "Grok & Cursor"
+        if cursorEnabled {
+            return "Grok Build"
         }
-        if grokEnabled {
-            return "Grok"
-        }
-        return "Cursor"
+        return "Grok"
     }
 
     static func namedString(in root: [String: Any], keys: [String]) -> String? {
@@ -1362,7 +1367,7 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
     var displayName: String {
         switch self {
         case .grok: "Grok"
-        case .cursor: "Cursor"
+        case .cursor: "Grok Build"
         case .claude: "Claude"
         case .gemini: "Google Gemini"
         case .openai: "ChatGPT / Codex"
@@ -1374,7 +1379,7 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
     var shortBadge: String {
         switch self {
         case .grok: "GRK"
-        case .cursor: "CUR"
+        case .cursor: "BLD"
         case .claude: "CLD"
         case .gemini: "GEM"
         case .openai: "GPT"
@@ -1396,7 +1401,7 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
     var tagline: String {
         switch self {
         case .grok: "Weekly quota via grok CLI or Grok.app"
-        case .cursor: "Auto, API, and Grok Bot via Cursor.app"
+        case .cursor: "Auto, API, and Grok Bot via Grok Build (formerly Cursor)"
         case .claude: "5-hour and weekly limits via Claude.app or Claude Code"
         case .gemini: "5-hour and weekly limits via Antigravity CLI (also Claude & GPT)"
         case .openai: "5-hour and weekly limits via Codex CLI"
@@ -1409,7 +1414,7 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
         case .grok:
             "Sign in with the grok CLI (`grok login`) in Terminal, or switch Grok Sign-In to CLI + Grok.app in Settings."
         case .cursor:
-            "Open Cursor on this Mac and sign in. Allow the one-time macOS Keychain prompt if Cursor uses Safe Storage."
+            "Open Grok Build (formerly Cursor) on this Mac and sign in. Allow the one-time macOS Keychain prompt if it uses Safe Storage."
         case .claude:
             "Sign in to Claude.app (and allow the one-time “Claude Safe Storage” Keychain prompt), or sign in with Claude Code CLI (`claude`)."
         case .gemini:
@@ -1439,7 +1444,7 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
         case .grok:
             ["/Applications/Grok.app"]
         case .cursor:
-            ["/Applications/Cursor.app"]
+            ["/Applications/Grok Build.app", "/Applications/Cursor.app"]
         case .claude:
             ["/Applications/Claude.app"]
         case .gemini:
@@ -1471,7 +1476,7 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
     var installButtonTitle: String {
         switch self {
         case .grok: "Get Grok"
-        case .cursor: "Download Cursor"
+        case .cursor: "Download Grok Build"
         case .claude: "Download Claude"
         case .gemini: "Get Antigravity"
         case .openai: "Get Codex CLI"

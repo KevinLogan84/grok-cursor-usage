@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1] - 2026-11-30
+
+### Changed
+
+- Updated **Cursor** references across the app, Services tab, menu bar badge (`BLD`), and README to **Grok Build** (formerly Cursor), while automatically checking both `Grok Build` and `Cursor` local app/state paths for seamless compatibility.
+
 ## [2.0] - 2026-11-28
 
 ### Added
@@ -66,7 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Spike Alerts start over when a pool resets during the day. A drop in usage, or a new billing period, becomes the new baseline, so later climbs are not measured against the reading from before the reset.
 - Grok usage reads the installed grok CLI version when it can, and falls back to the built-in version when it cannot. If xAI rejects that version as outdated, the app tries once more with a newer version, or the Grok row tells you to run `grok update` and then Refresh.
 
-[Unreleased]: https://github.com/KevinLogan84/grok-cursor-usage/compare/v2.0...HEAD
+[Unreleased]: https://github.com/KevinLogan84/grok-cursor-usage/compare/v2.1...HEAD
+[2.1]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v2.1
 [2.0]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v2.0
 [1.5]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v1.5
 [1.4]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v1.4

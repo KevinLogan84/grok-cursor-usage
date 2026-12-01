@@ -7,14 +7,14 @@ A macOS menu bar app that shows how much of your AI subscriptions you have used 
 - **Dynamic — only your subscriptions.** On first launch, the app detects which supported AI tools are already signed in on your Mac and shows only those meters. If you only use Grok, you only see Grok. Turn any service on or off anytime in the **Services** tab.
 - **Supported AI services:**
   - **Grok** (`grok` CLI or optional `Grok.app`)
-  - **Cursor** (Cursor Auto, API, and Grok Bot; combines into **Grok Ultra** when paired with Grok)
+  - **Grok Build (formerly Cursor)** (Auto, API, and Grok Bot)
   - **Claude** (5-hour and weekly limits via `Claude.app` or Claude Code CLI)
   - **Google Gemini / Antigravity** (5-hour and weekly limits via `agy` CLI — also displays **Claude & GPT** limits when present)
   - **ChatGPT / Codex** (5-hour and weekly limits via Codex CLI)
   - **GitHub Copilot** (monthly premium requests via GitHub CLI / Copilot local auth)
 - **Built-in connection helpers.** Click any service in the **Services** tab to open the app, run the CLI sign-in command in Terminal, copy the command, or check connection status.
 - **Uniform meters & pace.** Every card shows percent used (green below 50%, yellow from 50%, red from 80%), whether you are under, on pace, or over pace for the window (under is green, on pace or <5% over is yellow, 5%+ over is red), and the exact reset countdown in Central Time.
-- **Menu bar at a glance.** Shows the active service badge (`GRK`, `CUR`, `CLD`, `GEM`, `GPT`, `COP`), percent, and status dot.
+- **Menu bar at a glance.** Shows the active service badge (`GRK`, `BLD`, `CLD`, `GEM`, `GPT`, `COP`), percent, and status dot.
 - **Spike Alerts.** Optional notifications when usage climbs during the day (once or at every step from 5% to 50%).
 - **No data collection. No login.** You never create an account or enter a password into this app.
 
@@ -35,7 +35,7 @@ AI providers like Cursor, Anthropic, xAI, Google, OpenAI, and GitHub do not offe
 | Service | What it reads locally | Why that access is needed | Where it connects |
 | --- | --- | --- | --- |
 | **Grok** | `~/.grok/auth.json` (from `grok login`). Optionally `Grok.app` cookies **only** if you turn on **CLI + Grok.app** in Settings and grant Full Disk Access. | `grok` CLI stores your xAI OAuth session in `auth.json`. Full Disk Access is only needed if you opt into reading `Grok.app`'s sandboxed cookie file. | `cli-chat-proxy.grok.com`, `auth.x.ai` (and `grok.com` if `Grok.app` mode is enabled) |
-| **Cursor** | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` (access token only — refresh token is never read) and, if encrypted, the macOS Keychain item **"Cursor Safe Storage"**. | Cursor encrypts its local access token using Electron Safe Storage backed by your login Keychain. macOS shows a one-time **Allow** prompt so this app can decrypt the token in memory to request your usage. The decrypted token is never written to disk or logged. | `api2.cursor.sh` |
+| **Grok Build (formerly Cursor)** | `~/Library/Application Support/Grok Build` (or `Cursor`) `User/globalStorage/state.vscdb` (access token only — refresh token is never read) and, if encrypted, the macOS Keychain item **"Cursor Safe Storage"**. | Grok Build / Cursor encrypts its local access token using Electron Safe Storage backed by your login Keychain. macOS shows a one-time **Allow** prompt so this app can decrypt the token in memory to request your usage. The decrypted token is never written to disk or logged. | `api2.cursor.sh` |
 | **Claude** | `~/Library/Application Support/Claude/config.json` (`oauth:tokenCacheV2`) + the macOS Keychain item **"Claude Safe Storage"**, or `~/.claude/.credentials.json` (Claude Code CLI). | `Claude.app` encrypts its OAuth session cache with Electron Safe Storage in your login Keychain. macOS asks once to allow reading **"Claude Safe Storage"** so this app can decrypt the Claude Code bearer token in memory to read your 5-hour and weekly usage windows. The refresh token is never sent. | `api.anthropic.com` |
 | **Google Gemini (Antigravity)** | Runs your locally installed `agy` CLI (`agy -p /usage --output-format json`) with auto-update and browser launch disabled. | Antigravity already manages your Google sign-in locally and exposes a non-interactive `/usage` JSON report. Calling `agy` avoids touching Google credentials directly. | Local `agy` CLI |
 | **ChatGPT / Codex** | `~/.codex/auth.json` (or `$CODEX_HOME/auth.json`) created by `codex login`. | The Codex CLI stores your ChatGPT OAuth access token locally in `auth.json`, which authorizes reading your 5-hour and weekly rate-limit windows. | `chatgpt.com` |
