@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-01
+
+### Fixed
+
+- Fixed early-window pace math: removed the 2% elapsed-time bypass that forced the first ~3.4 hours of a 7-day window to show "on pace" regardless of usage (for example, 10% used ~1 hour into a 7-day week now accurately shows `9% over` in red).
+
 ## [2.1] - 2026-11-30
 
 ### Changed
@@ -72,7 +78,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Spike Alerts start over when a pool resets during the day. A drop in usage, or a new billing period, becomes the new baseline, so later climbs are not measured against the reading from before the reset.
 - Grok usage reads the installed grok CLI version when it can, and falls back to the built-in version when it cannot. If xAI rejects that version as outdated, the app tries once more with a newer version, or the Grok row tells you to run `grok update` and then Refresh.
 
-[Unreleased]: https://github.com/KevinLogan84/grok-cursor-usage/compare/v2.1...HEAD
+[Unreleased]: https://github.com/KevinLogan84/grok-cursor-usage/compare/v2.1.1...HEAD
+[2.1.1]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v2.1.1
 [2.1]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v2.1
 [2.0]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v2.0
 [1.5]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v1.5

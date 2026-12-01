@@ -819,8 +819,6 @@ enum QuotaParsing {
         }
         guard dated == samples.count, dated > 0 else { return nil }
         let expected = expectedSum / Double(dated)
-        // Same early-period rule as `pace`: the first 2% of the window is on pace.
-        if expected < 2 { return .onPace }
         let delta = Int((usedPercent - expected).rounded())
         if delta >= 1 { return .over(delta) }
         if delta <= -1 { return .under(abs(delta)) }
@@ -833,7 +831,6 @@ enum QuotaParsing {
         let total = end.timeIntervalSince(start)
         guard total > 60 else { return nil }
         let elapsed = min(1, max(0, now.timeIntervalSince(start) / total))
-        guard elapsed >= 0.02 else { return .onPace }
         let delta = Int((usedPercent - (elapsed * 100)).rounded())
         if delta >= 1 { return .over(delta) }
         if delta <= -1 { return .under(abs(delta)) }

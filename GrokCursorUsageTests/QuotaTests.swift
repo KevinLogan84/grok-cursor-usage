@@ -772,9 +772,18 @@ struct QuotaTests {
         #expect(QuotaParsing.pace(usedPercent: 70, start: start, end: end, now: halfway) == .over(20))
         #expect(QuotaParsing.pace(usedPercent: 50, start: start, end: end, now: halfway) == .onPace)
 
+        // 1 hour into a 10-day window (~0.42% elapsed): 90% used is 90% over, 0% used is on pace.
         let early = start.addingTimeInterval(60 * 60)
-        #expect(QuotaParsing.pace(usedPercent: 90, start: start, end: end, now: early) == .onPace)
+        #expect(QuotaParsing.pace(usedPercent: 90, start: start, end: end, now: early) == .over(90))
+        #expect(QuotaParsing.pace(usedPercent: 10, start: start, end: end, now: early) == .over(10))
         #expect(QuotaParsing.pace(usedPercent: 0, start: start, end: end, now: early) == .onPace)
+
+        // 1h 5m into a 7-day week (~0.64% elapsed): 10% used is 9% over (red), never "on pace".
+        let weekEnd = start.addingTimeInterval(7 * 24 * 60 * 60)
+        let oneHourFiveMin = start.addingTimeInterval(65 * 60)
+        let weekPace = QuotaParsing.pace(usedPercent: 10, start: start, end: weekEnd, now: oneHourFiveMin)
+        #expect(weekPace == .over(9))
+        #expect(weekPace?.colorBand == .red)
     }
 
     /// The fetcher keeps any payload `looksLikeBillingJSON` accepts, so the bar
@@ -2513,7 +2522,13 @@ struct QuotaTests {
         }
         let justStarted = QuotaParsing.combinedAllowance(zeros, now: early)
         #expect(justStarted?.usedPercent == 0)
-        #expect(justStarted?.pace == .onPace)
+        #expect(justStarted?.pace == .under(1))
+
+        let earlyTen = QuotaParsing.combinedAllowance(
+            [QuotaParsing.AllowanceSample(usedPercent: 10, start: start, end: end)],
+            now: start.addingTimeInterval(65 * 60)
+        )
+        #expect(earlyTen?.pace == .over(9))
 
         let halfwayZeros = QuotaParsing.combinedAllowance(zeros, now: halfway)
         #expect(halfwayZeros?.usedPercent == 0)
