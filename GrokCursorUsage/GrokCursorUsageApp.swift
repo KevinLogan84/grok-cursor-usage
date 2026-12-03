@@ -19,7 +19,7 @@ final class AppModel {
         let notifier = QuotaAlertNotifier()
         self.notifier = notifier
         quotas = QuotaMonitor(notifier: notifier, services: services)
-        snapshots = QuotaSnapshotPublisher(quotas: quotas)
+        snapshots = QuotaSnapshotPublisher(quotas: quotas, appearance: appearance)
         quotas.start()
         snapshots.start()
         updates.start()

@@ -50,17 +50,164 @@ enum AppearancePreference: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Time zone selection backed by IANA time zone identifiers. Uses only the OS
+/// time zone table and never requests Location Services.
+enum TimeZonePreference {
+    static let storageKey = "com.grokcursorusage.timeZoneIdentifier"
+    static let systemSelection = ""
+
+    struct Option: Identifiable, Hashable, Sendable {
+        let id: String
+        let offsetSeconds: Int
+        let displayName: String
+    }
+
+    static func normalized(stored identifier: String?) -> String {
+        guard let trimmed = identifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              TimeZone(identifier: trimmed) != nil
+        else {
+            return systemSelection
+        }
+        return trimmed
+    }
+
+    static func resolved(stored identifier: String?) -> TimeZone {
+        let id = normalized(stored: identifier)
+        if !id.isEmpty, let zone = TimeZone(identifier: id) {
+            return zone
+        }
+        return .current
+    }
+
+    static func storedTimeZone(defaults: UserDefaults = .standard) -> TimeZone {
+        resolved(stored: defaults.string(forKey: storageKey))
+    }
+
+    static func abbreviation(for timeZone: TimeZone, at date: Date = .now) -> String {
+        if let abbrev = timeZone.abbreviation(for: date), !abbrev.isEmpty {
+            return abbrev
+        }
+        return utcOffsetLabel(for: timeZone, at: date)
+    }
+
+    static func utcOffsetLabel(for timeZone: TimeZone, at date: Date = .now) -> String {
+        let totalMinutes = timeZone.secondsFromGMT(for: date) / 60
+        let sign = totalMinutes >= 0 ? "+" : "-"
+        let absMinutes = abs(totalMinutes)
+        let hours = absMinutes / 60
+        let minutes = absMinutes % 60
+        return String(format: "UTC%@%02d:%02d", sign, hours, minutes)
+    }
+
+    static func readableIdentifier(_ identifier: String) -> String {
+        identifier
+            .replacingOccurrences(of: "_", with: " ")
+            .replacingOccurrences(of: "/", with: " / ")
+    }
+
+    static func systemLabel(at date: Date = .now) -> String {
+        let current = TimeZone.current
+        let name = readableIdentifier(current.identifier)
+        let abbrev = abbreviation(for: current, at: date)
+        return "System (\(name) · \(abbrev))"
+    }
+
+    static func currentTimePreview(for timeZone: TimeZone, at date: Date = .now) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US")
+        formatter.timeZone = timeZone
+        formatter.dateFormat = "h:mm a"
+        let clock = formatter.string(from: date)
+        let abbrev = abbreviation(for: timeZone, at: date)
+        let offset = utcOffsetLabel(for: timeZone, at: date)
+        if abbrev.hasPrefix("GMT+") || abbrev.hasPrefix("GMT-") || abbrev == offset {
+            return "\(clock) (\(offset))"
+        }
+        return "\(clock) \(abbrev) (\(offset))"
+    }
+
+    private static let modernIdentifierReplacements: [String: String] = [
+        "Asia/Calcutta": "Asia/Kolkata",
+        "Asia/Katmandu": "Asia/Kathmandu",
+        "Asia/Rangoon": "Asia/Yangon",
+        "Asia/Saigon": "Asia/Ho_Chi_Minh",
+        "Europe/Kiev": "Europe/Kyiv",
+    ]
+
+    static func allOptions(at date: Date = .now) -> [Option] {
+        var ids = Set(TimeZone.knownTimeZoneIdentifiers.map { id in
+            if let modern = modernIdentifierReplacements[id], TimeZone(identifier: modern) != nil {
+                return modern
+            }
+            return id
+        })
+        ids.insert("UTC")
+        return ids.compactMap { id -> Option? in
+            guard let zone = TimeZone(identifier: id) else { return nil }
+            let offset = zone.secondsFromGMT(for: date)
+            let offsetStr = utcOffsetLabel(for: zone, at: date)
+            let readable = readableIdentifier(id)
+            let abbrev = zone.abbreviation(for: date)
+            let displayName: String
+            if let abbrev,
+               !abbrev.isEmpty,
+               !abbrev.hasPrefix("GMT+"),
+               !abbrev.hasPrefix("GMT-"),
+               abbrev != readable {
+                displayName = "\(offsetStr) · \(readable) (\(abbrev))"
+            } else {
+                displayName = "\(offsetStr) · \(readable)"
+            }
+            return Option(id: id, offsetSeconds: offset, displayName: displayName)
+        }
+        .sorted { lhs, rhs in
+            if lhs.offsetSeconds != rhs.offsetSeconds {
+                return lhs.offsetSeconds < rhs.offsetSeconds
+            }
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class AppearancePreferenceStore {
     static let storageKey = "com.grokcursorusage.appearancePreference"
     static let scaleKey = "com.grokcursorusage.interfaceScale"
+    static let timeZoneKey = TimeZonePreference.storageKey
 
     var preference: AppearancePreference {
         didSet {
             guard preference != oldValue else { return }
             defaults.set(preference.rawValue, forKey: Self.storageKey)
         }
+    }
+
+    /// Selected IANA time zone identifier, or empty string for System.
+    var timeZoneIdentifier: String {
+        didSet {
+            let normalized = TimeZonePreference.normalized(stored: timeZoneIdentifier)
+            if normalized != timeZoneIdentifier {
+                timeZoneIdentifier = normalized
+                return
+            }
+            guard timeZoneIdentifier != oldValue else { return }
+            if timeZoneIdentifier.isEmpty {
+                defaults.removeObject(forKey: Self.timeZoneKey)
+            } else {
+                defaults.set(timeZoneIdentifier, forKey: Self.timeZoneKey)
+            }
+        }
+    }
+
+    var resolvedTimeZone: TimeZone {
+        TimeZonePreference.resolved(stored: timeZoneIdentifier)
+    }
+
+    var isCustomTimeZone: Bool {
+        !timeZoneIdentifier.isEmpty
     }
 
     /// What the system is using right now. The menu follows this when Appearance is System.
@@ -90,6 +237,9 @@ final class AppearancePreferenceStore {
         self.defaults = defaults
         preference = AppearancePreference.resolved(
             stored: defaults.string(forKey: Self.storageKey)
+        )
+        timeZoneIdentifier = TimeZonePreference.normalized(
+            stored: defaults.string(forKey: Self.timeZoneKey)
         )
         let stored = defaults.object(forKey: Self.scaleKey) as? Double
         interfaceScale = MenuMetrics.clamp(stored ?? MenuMetrics.defaultScale)

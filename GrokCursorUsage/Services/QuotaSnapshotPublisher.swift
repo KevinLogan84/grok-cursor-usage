@@ -5,6 +5,7 @@ import Observation
 @MainActor
 final class QuotaSnapshotPublisher {
     private let quotas: QuotaMonitor
+    private let appearance: AppearancePreferenceStore?
     private let cloudStore: NSUbiquitousKeyValueStore
     private var debounceTask: Task<Void, Never>?
     private var lastWritten: QuotaSnapshot?
@@ -14,9 +15,11 @@ final class QuotaSnapshotPublisher {
 
     init(
         quotas: QuotaMonitor,
+        appearance: AppearancePreferenceStore? = nil,
         cloudStore: NSUbiquitousKeyValueStore = .default
     ) {
         self.quotas = quotas
+        self.appearance = appearance
         self.cloudStore = cloudStore
     }
 
@@ -55,6 +58,7 @@ final class QuotaSnapshotPublisher {
             _ = quotas.copilotPlanTitle
             _ = quotas.enabledServices
             _ = quotas.lastUpdated
+            _ = appearance?.timeZoneIdentifier
         } onChange: { [weak self] in
             Task { @MainActor in
                 self?.publishSoon()
@@ -85,7 +89,8 @@ final class QuotaSnapshotPublisher {
             openaiWindows: quotas.openaiWindows,
             openaiPlanTitle: quotas.openaiPlanTitle,
             copilotWindows: quotas.copilotWindows,
-            copilotPlanTitle: quotas.copilotPlanTitle
+            copilotPlanTitle: quotas.copilotPlanTitle,
+            timeZoneIdentifier: appearance?.isCustomTimeZone == true ? appearance?.timeZoneIdentifier : nil
         )
         if !ignoreFirstWriteCap,
            QuotaSnapshotPublishPolicy.shouldWaitForFirstRefresh(

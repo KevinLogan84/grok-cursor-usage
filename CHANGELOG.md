@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2] - 2026-12-03
+
+### Added
+
+- **International Time Zone selector in Settings**: Choose **System** (follows this Mac's clock with no Location Services) or any of the 440+ international IANA time zones (including `UTC` and modern city names), sorted by UTC offset with a live current-time preview and one-click Reset.
+
+### Changed
+
+- Replaced hardcoded Central Time (`CT`) reset formatting across all usage meters (Grok, Grok Build, Claude, Google Gemini, Claude & GPT, ChatGPT / Codex, GitHub Copilot), daily spike alerts, and iCloud snapshots for the iPhone viewer so everything reflects the selected time zone.
+
 ## [2.1.1] - 2026-12-01
 
 ### Fixed

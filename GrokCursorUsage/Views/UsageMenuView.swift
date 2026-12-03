@@ -42,8 +42,10 @@ struct UsageMenuView: View {
     @State private var tab: MenuTab = .usage
     @State private var expandedService: AIService?
     @State private var copiedService: AIService?
+    private let timeZoneOptions = TimeZonePreference.allOptions()
 
     private var scale: Double { appearance.interfaceScale }
+    private var timeZone: TimeZone { appearance.resolvedTimeZone }
 
     private func points(_ original: CGFloat) -> CGFloat {
         MenuMetrics.points(original, scale: scale)
@@ -85,6 +87,7 @@ struct UsageMenuView: View {
         .onChange(of: expandedService) { _, _ in onLayout() }
         .onChange(of: services.enabledServices) { _, _ in onLayout() }
         .onChange(of: appearance.interfaceScale) { _, _ in onLayout() }
+        .onChange(of: appearance.timeZoneIdentifier) { _, _ in onLayout() }
         .onChange(of: updates.notice) { _, _ in onLayout() }
     }
 
@@ -136,6 +139,7 @@ struct UsageMenuView: View {
                         cursorEnabled: services.isEnabled(.cursor),
                         scale: scale,
                         isRefreshing: quotas.isRefreshing,
+                        timeZone: timeZone,
                         onConnect: { target in
                             openConnectGuide(for: target)
                         }
@@ -147,6 +151,7 @@ struct UsageMenuView: View {
                         title: quotas.claudeCardTitle,
                         windows: quotas.claudeWindows,
                         scale: scale,
+                        timeZone: timeZone,
                         connectLabel: "Connect Claude",
                         onConnect: { openConnectGuide(for: .claude) }
                     )
@@ -159,6 +164,7 @@ struct UsageMenuView: View {
                             title: GeminiUsageCopy.cardTitle,
                             windows: GeminiUsageParsing.loadingWindows(),
                             scale: scale,
+                            timeZone: timeZone,
                             connectLabel: "Connect Google Gemini",
                             onConnect: { openConnectGuide(for: .gemini) }
                         )
@@ -168,6 +174,7 @@ struct UsageMenuView: View {
                                 title: section.title,
                                 windows: section.windows,
                                 scale: scale,
+                                timeZone: timeZone,
                                 connectLabel: section.id == "google-gemini" ? "Connect Google Gemini" : nil,
                                 onConnect: { openConnectGuide(for: .gemini) }
                             )
@@ -180,6 +187,7 @@ struct UsageMenuView: View {
                         title: quotas.openaiCardTitle,
                         windows: quotas.openaiWindows,
                         scale: scale,
+                        timeZone: timeZone,
                         connectLabel: "Connect ChatGPT / Codex",
                         onConnect: { openConnectGuide(for: .openai) }
                     )
@@ -190,6 +198,7 @@ struct UsageMenuView: View {
                         title: quotas.copilotCardTitle,
                         windows: quotas.copilotWindows,
                         scale: scale,
+                        timeZone: timeZone,
                         connectLabel: "Connect GitHub Copilot",
                         onConnect: { openConnectGuide(for: .copilot) }
                     )
@@ -496,6 +505,40 @@ struct UsageMenuView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
+                VStack(alignment: .leading, spacing: points(6)) {
+                    HStack {
+                        Text("Time Zone")
+                            .font(MenuMetrics.font(15, scale: scale, weight: .semibold))
+                            .foregroundStyle(LiquidGlass.textPrimary)
+                        Spacer()
+                        if appearance.isCustomTimeZone {
+                            Button("Reset") {
+                                appearance.timeZoneIdentifier = TimeZonePreference.systemSelection
+                            }
+                            .font(MenuMetrics.font(13, scale: scale))
+                            .buttonStyle(.borderless)
+                            .accessibilityHint("Returns time zone to this Mac's system setting")
+                        }
+                    }
+                    Picker("Time Zone", selection: $appearance.timeZoneIdentifier) {
+                        Text(TimeZonePreference.systemLabel())
+                            .tag(TimeZonePreference.systemSelection)
+                        Divider()
+                        ForEach(timeZoneOptions) { option in
+                            Text(option.displayName).tag(option.id)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .font(MenuMetrics.font(13, scale: scale))
+                    .accessibilityLabel("Time Zone")
+                    Text("All reset times and daily alerts use \(TimeZonePreference.readableIdentifier(timeZone.identifier)) · \(TimeZonePreference.currentTimePreview(for: timeZone)).")
+                        .font(MenuMetrics.font(12, scale: scale))
+                        .foregroundStyle(LiquidGlass.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 if services.isEnabled(.grok) {
                     VStack(alignment: .leading, spacing: points(6)) {
                         Text("Grok Sign-In")
@@ -682,6 +725,7 @@ private struct GrokCursorCard: View {
     var cursorEnabled: Bool
     var scale: Double
     var isRefreshing: Bool
+    var timeZone: TimeZone = .current
     var now: Date = .now
     var onConnect: (AIService) -> Void
 
@@ -892,7 +936,7 @@ private struct GrokCursorCard: View {
     private var sharedReset: Date? {
         let resets = readySamples.compactMap(\.bar.periodEnd)
         guard resets.count == readySamples.count,
-              QuotaParsing.subscriptionResetsShareOneLine(resets) else {
+              QuotaParsing.subscriptionResetsShareOneLine(resets, timeZone: timeZone) else {
             return nil
         }
         return resets.first
@@ -900,12 +944,12 @@ private struct GrokCursorCard: View {
 
     private var resetLines: [String] {
         if let reset = sharedReset {
-            return [QuotaParsing.subscriptionResetLine(reset: reset, now: now)]
+            return [QuotaParsing.subscriptionResetLine(reset: reset, now: now, timeZone: timeZone)]
         }
         var lines: [String] = []
         for sample in readySamples {
             guard let reset = sample.bar.periodEnd else { continue }
-            let line = QuotaParsing.subscriptionResetLine(reset: reset, now: now)
+            let line = QuotaParsing.subscriptionResetLine(reset: reset, now: now, timeZone: timeZone)
             if !lines.contains(line) {
                 lines.append(line)
             }
@@ -983,6 +1027,7 @@ private struct PlanUsageCard<Window: PlanWindowReading>: View {
     let title: String
     let windows: [Window]
     let scale: Double
+    var timeZone: TimeZone = .current
     var connectLabel: String? = nil
     var onConnect: (() -> Void)? = nil
 
@@ -1087,7 +1132,7 @@ private struct PlanUsageCard<Window: PlanWindowReading>: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if let line = window.resetLine(at: now) {
+            if let line = window.resetLine(at: now, timeZone: timeZone) {
                 Text(line)
                     .font(MenuMetrics.font(11, scale: scale))
                     .foregroundStyle(LiquidGlass.textPrimary)
@@ -1110,7 +1155,7 @@ private struct PlanUsageCard<Window: PlanWindowReading>: View {
         }
         var parts = ["\(title), \(window.title), \(window.usedText)"]
         if let pace { parts.append(pace.text) }
-        if let line = window.resetLine(at: now) { parts.append(line) }
+        if let line = window.resetLine(at: now, timeZone: timeZone) { parts.append(line) }
         return parts.joined(separator: ", ")
     }
 }

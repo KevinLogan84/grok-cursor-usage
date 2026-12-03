@@ -850,9 +850,13 @@ enum QuotaParsing {
         }
     }
 
-    static func resetCaption(reset: Date?, now: Date) -> String {
+    static func resetCaption(
+        reset: Date?,
+        now: Date,
+        timeZone: TimeZone = TimeZonePreference.storedTimeZone()
+    ) -> String {
         guard let reset else { return "" }
-        let day = monthDay.string(from: reset)
+        let day = monthDay(timeZone: timeZone).string(from: reset)
         let remaining = remainingPhrase(until: reset, now: now)
         if remaining.isEmpty {
             return "Resets \(day)"
@@ -860,16 +864,21 @@ enum QuotaParsing {
         return "Resets \(day) (\(remaining) left)"
     }
 
-    /// One line for pools that reset together. Clock time is America/Chicago,
-    /// to the minute, labeled CT. Days include leftover hours and minutes:
-    /// "Resets Nov 3, 2:49 PM CT · 6d 23h 9m left"
-    static func subscriptionResetLine(reset: Date, now: Date) -> String {
-        let clock = subscriptionResetClock.string(from: reset)
+    /// One line for pools that reset together. Clock time is formatted in the
+    /// user's selected time zone, to the minute, with its abbreviation:
+    /// "Resets Nov 3, 2:49 PM CST · 6d 23h 9m left"
+    static func subscriptionResetLine(
+        reset: Date,
+        now: Date,
+        timeZone: TimeZone = TimeZonePreference.storedTimeZone()
+    ) -> String {
+        let clock = subscriptionResetClock(timeZone: timeZone).string(from: reset)
+        let abbrev = TimeZonePreference.abbreviation(for: timeZone, at: reset)
         let remaining = subscriptionRemainingPhrase(until: reset, now: now)
         if remaining.isEmpty {
-            return "Resets \(clock) CT"
+            return "Resets \(clock) \(abbrev)"
         }
-        return "Resets \(clock) CT · \(remaining) left"
+        return "Resets \(clock) \(abbrev) · \(remaining) left"
     }
 
     /// Subscription reset countdown. A day or more is always "Nd Hh Mm",
@@ -893,12 +902,16 @@ enum QuotaParsing {
         return "under a minute"
     }
 
-    /// True when every date prints as the same Chicago minute. An empty list
+    /// True when every date prints as the same minute in `timeZone`. An empty list
     /// does not share a line. Callers pass only the ready pools' resets.
-    static func subscriptionResetsShareOneLine(_ resets: [Date]) -> Bool {
+    static func subscriptionResetsShareOneLine(
+        _ resets: [Date],
+        timeZone: TimeZone = TimeZonePreference.storedTimeZone()
+    ) -> Bool {
         guard let first = resets.first else { return false }
-        let clock = subscriptionResetClock.string(from: first)
-        return resets.dropFirst().allSatisfy { subscriptionResetClock.string(from: $0) == clock }
+        let formatter = subscriptionResetClock(timeZone: timeZone)
+        let clock = formatter.string(from: first)
+        return resets.dropFirst().allSatisfy { formatter.string(from: $0) == clock }
     }
 
     static func remainingPhrase(until end: Date, now: Date) -> String {
@@ -1010,26 +1023,19 @@ enum QuotaParsing {
         Int(value.rounded())
     }
 
-    private static var monthDay: DateFormatter {
+    private static func monthDay(timeZone: TimeZone) -> DateFormatter {
         let formatter = DateFormatter()
         formatter.locale = .current
-        formatter.timeZone = .current
+        formatter.timeZone = timeZone
         formatter.setLocalizedDateFormatFromTemplate("MMMd")
         return formatter
     }
 
-    private static let chicago: TimeZone = {
-        if let zone = TimeZone(identifier: "America/Chicago") {
-            return zone
-        }
-        return TimeZone(secondsFromGMT: 0) ?? .current
-    }()
-
-    private static var subscriptionResetClock: DateFormatter {
+    private static func subscriptionResetClock(timeZone: TimeZone) -> DateFormatter {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "en_US")
-        formatter.timeZone = chicago
+        formatter.timeZone = timeZone
         formatter.dateFormat = "MMM d, h:mm a"
         return formatter
     }
@@ -1559,7 +1565,13 @@ protocol PlanWindowReading: Equatable, Identifiable, Sendable where ID == String
     func isCurrent(at now: Date) -> Bool
     func hint(at now: Date) -> String
     func pace(at now: Date) -> QuotaPace?
-    func resetLine(at now: Date) -> String?
+    func resetLine(at now: Date, timeZone: TimeZone) -> String?
+}
+
+extension PlanWindowReading {
+    func resetLine(at now: Date) -> String? {
+        resetLine(at: now, timeZone: TimeZonePreference.storedTimeZone())
+    }
 }
 
 enum GrokUltraCopy {
@@ -1617,9 +1629,9 @@ struct ClaudeWindowReading: Codable, Equatable, Sendable, Identifiable, PlanWind
         return QuotaParsing.pace(usedPercent: usedPercent, start: periodStart, end: reset, now: now)
     }
 
-    func resetLine(at now: Date) -> String? {
+    func resetLine(at now: Date, timeZone: TimeZone = TimeZonePreference.storedTimeZone()) -> String? {
         guard isCurrent(at: now), let reset = validReset else { return nil }
-        return QuotaParsing.subscriptionResetLine(reset: reset, now: now)
+        return QuotaParsing.subscriptionResetLine(reset: reset, now: now, timeZone: timeZone)
     }
 }
 
@@ -1803,10 +1815,10 @@ struct GeminiWindowReading: Codable, Equatable, Sendable, Identifiable, PlanWind
         return QuotaParsing.pace(usedPercent: usedPercent, start: periodStart, end: reset, now: now)
     }
 
-    func resetLine(at now: Date) -> String? {
+    func resetLine(at now: Date, timeZone: TimeZone = TimeZonePreference.storedTimeZone()) -> String? {
         guard isCurrent(at: now) else { return nil }
         if let reset = validReset {
-            return QuotaParsing.subscriptionResetLine(reset: reset, now: now)
+            return QuotaParsing.subscriptionResetLine(reset: reset, now: now, timeZone: timeZone)
         }
         return displayedPercent == 0 ? GeminiUsageCopy.resetsAfterFirstUse : nil
     }
@@ -2178,10 +2190,10 @@ struct ServiceWindowReading: Codable, Equatable, Sendable, Identifiable, PlanWin
         return QuotaParsing.pace(usedPercent: usedPercent, start: periodStart, end: reset, now: now)
     }
 
-    func resetLine(at now: Date) -> String? {
+    func resetLine(at now: Date, timeZone: TimeZone = TimeZonePreference.storedTimeZone()) -> String? {
         guard isCurrent(at: now) else { return nil }
         if let reset = validReset {
-            return QuotaParsing.subscriptionResetLine(reset: reset, now: now)
+            return QuotaParsing.subscriptionResetLine(reset: reset, now: now, timeZone: timeZone)
         }
         return nil
     }

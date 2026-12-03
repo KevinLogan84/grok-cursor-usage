@@ -2652,9 +2652,10 @@ struct QuotaTests {
 
         let now = try #require(QuotaParsing.parseISODate("2026-10-30T10:58:00Z"))
         let reset = try #require(QuotaParsing.parseISODate("2026-11-03T20:49:24Z"))
+        let chicago = try #require(TimeZone(identifier: "America/Chicago"))
         #expect(
-            QuotaParsing.subscriptionResetLine(reset: reset, now: now)
-                == "Resets Nov 3, 2:49 PM CT · 4d 9h 51m left"
+            QuotaParsing.subscriptionResetLine(reset: reset, now: now, timeZone: chicago)
+                == "Resets Nov 3, 2:49 PM CST · 4d 9h 51m left"
         )
 
         let cursor = try #require(QuotaParsing.cursorBars(from: period, now: now))
@@ -2809,27 +2810,79 @@ struct QuotaTests {
         #expect(QuotaParsing.visibleSegmentMinimum == 4)
     }
 
-    /// The live Cursor and Grok Bot windows end 2026-11-03 20:49:24Z, which is
-    /// 2:49 PM CT after daylight saving ends. Pools that print as that same
-    /// minute share one reset line. A day or more counts leftover minutes.
+    /// Reset lines format in the selected time zone with its abbreviation.
+    /// Pools that print as the same minute in that zone share one reset line.
     @Test
-    func subscriptionResetLineUsesTheChicagoMinute() {
+    func subscriptionResetLineUsesSelectedTimeZone() throws {
         let reset = QuotaParsing.parseISODate("2026-11-03T20:49:24Z")!
         let now = QuotaParsing.parseISODate("2026-10-27T21:40:00Z")!
+        let chicago = try #require(TimeZone(identifier: "America/Chicago"))
+        let london = try #require(TimeZone(identifier: "Europe/London"))
+        let tokyo = try #require(TimeZone(identifier: "Asia/Tokyo"))
+        let kolkata = try #require(TimeZone(identifier: "Asia/Kolkata"))
+
         #expect(
-            QuotaParsing.subscriptionResetLine(reset: reset, now: now)
-                == "Resets Nov 3, 2:49 PM CT · 6d 23h 9m left"
+            QuotaParsing.subscriptionResetLine(reset: reset, now: now, timeZone: chicago)
+                == "Resets Nov 3, 2:49 PM \(TimeZonePreference.abbreviation(for: chicago, at: reset)) · 6d 23h 9m left"
+        )
+        #expect(
+            QuotaParsing.subscriptionResetLine(reset: reset, now: now, timeZone: london)
+                == "Resets Nov 3, 8:49 PM \(TimeZonePreference.abbreviation(for: london, at: reset)) · 6d 23h 9m left"
+        )
+        #expect(
+            QuotaParsing.subscriptionResetLine(reset: reset, now: now, timeZone: tokyo)
+                == "Resets Nov 4, 5:49 AM \(TimeZonePreference.abbreviation(for: tokyo, at: reset)) · 6d 23h 9m left"
+        )
+        #expect(
+            QuotaParsing.subscriptionResetLine(reset: reset, now: now, timeZone: kolkata)
+                == "Resets Nov 4, 2:19 AM \(TimeZonePreference.abbreviation(for: kolkata, at: reset)) · 6d 23h 9m left"
         )
         #expect(QuotaParsing.subscriptionRemainingPhrase(until: reset, now: now) == "6d 23h 9m")
         #expect(QuotaParsing.remainingPhrase(until: reset, now: now) == "6d 23h")
         let after = reset.addingTimeInterval(5)
-        #expect(QuotaParsing.subscriptionResetLine(reset: reset, now: after) == "Resets Nov 3, 2:49 PM CT")
+        #expect(QuotaParsing.subscriptionResetLine(reset: reset, now: after, timeZone: chicago) == "Resets Nov 3, 2:49 PM CST")
 
         let sameMinute = reset.addingTimeInterval(20)
-        #expect(QuotaParsing.subscriptionResetsShareOneLine([reset, sameMinute, reset]))
+        #expect(QuotaParsing.subscriptionResetsShareOneLine([reset, sameMinute, reset], timeZone: chicago))
         let nextMinute = reset.addingTimeInterval(60)
-        #expect(!QuotaParsing.subscriptionResetsShareOneLine([reset, nextMinute]))
-        #expect(!QuotaParsing.subscriptionResetsShareOneLine([]))
+        #expect(!QuotaParsing.subscriptionResetsShareOneLine([reset, nextMinute], timeZone: chicago))
+        #expect(!QuotaParsing.subscriptionResetsShareOneLine([], timeZone: chicago))
+    }
+
+    @Test
+    @MainActor
+    func timeZonePreferenceIncludesInternationalZonesAndPersists() throws {
+        let options = TimeZonePreference.allOptions()
+        let ids = Set(options.map(\.id))
+        #expect(options.count >= 400)
+        #expect(ids.contains("UTC"))
+        #expect(ids.contains("America/New_York"))
+        #expect(ids.contains("Europe/London"))
+        #expect(ids.contains("Asia/Tokyo"))
+        #expect(ids.contains("Asia/Kolkata"))
+        #expect(ids.contains("Asia/Kathmandu"))
+        #expect(ids.contains("Australia/Sydney"))
+        #expect(ids.contains("Pacific/Auckland"))
+
+        let suiteName = "TimeZonePreferenceTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = AppearancePreferenceStore(defaults: defaults)
+        #expect(store.timeZoneIdentifier == TimeZonePreference.systemSelection)
+        #expect(!store.isCustomTimeZone)
+
+        store.timeZoneIdentifier = "Asia/Tokyo"
+        #expect(store.isCustomTimeZone)
+        #expect(store.resolvedTimeZone.identifier == "Asia/Tokyo")
+
+        let reloaded = AppearancePreferenceStore(defaults: defaults)
+        #expect(reloaded.timeZoneIdentifier == "Asia/Tokyo")
+        #expect(reloaded.resolvedTimeZone.identifier == "Asia/Tokyo")
+
+        reloaded.timeZoneIdentifier = "Not/A_Real_Zone"
+        #expect(reloaded.timeZoneIdentifier == TimeZonePreference.systemSelection)
+        #expect(!reloaded.isCustomTimeZone)
     }
 
     /// Pace math is unchanged. The label is green under, yellow on pace or

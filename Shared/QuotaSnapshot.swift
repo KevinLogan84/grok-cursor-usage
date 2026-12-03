@@ -20,6 +20,8 @@ struct QuotaSnapshot: Codable, Equatable, Sendable {
     /// GitHub Copilot monthly window.
     var copilotWindows: [ServiceWindowReading]
     var copilotPlanTitle: String?
+    /// Optional IANA time zone identifier chosen on the Mac. Nil means System.
+    var timeZoneIdentifier: String?
 
     var claudeCardTitle: String { claudePlanTitle ?? ClaudeUsageCopy.cardTitle }
     var openaiCardTitle: String { openaiPlanTitle ?? OpenAIUsageCopy.cardTitle }
@@ -37,7 +39,8 @@ struct QuotaSnapshot: Codable, Equatable, Sendable {
         openaiWindows: [ServiceWindowReading] = [],
         openaiPlanTitle: String? = nil,
         copilotWindows: [ServiceWindowReading] = [],
-        copilotPlanTitle: String? = nil
+        copilotPlanTitle: String? = nil,
+        timeZoneIdentifier: String? = nil
     ) {
         self.version = version
         self.lastUpdated = lastUpdated
@@ -51,6 +54,7 @@ struct QuotaSnapshot: Codable, Equatable, Sendable {
         self.openaiPlanTitle = openaiPlanTitle
         self.copilotWindows = copilotWindows
         self.copilotPlanTitle = copilotPlanTitle
+        self.timeZoneIdentifier = timeZoneIdentifier
     }
 
     static let staleAfter: TimeInterval = 30 * 60
@@ -70,6 +74,7 @@ struct QuotaSnapshot: Codable, Equatable, Sendable {
         case geminiWindows
         case openaiWindows, openaiPlanTitle
         case copilotWindows, copilotPlanTitle
+        case timeZoneIdentifier
     }
 
     init(from decoder: Decoder) throws {
@@ -86,6 +91,7 @@ struct QuotaSnapshot: Codable, Equatable, Sendable {
         openaiPlanTitle = try container.decodeIfPresent(String.self, forKey: .openaiPlanTitle)
         copilotWindows = try container.decodeIfPresent([ServiceWindowReading].self, forKey: .copilotWindows) ?? []
         copilotPlanTitle = try container.decodeIfPresent(String.self, forKey: .copilotPlanTitle)
+        timeZoneIdentifier = try container.decodeIfPresent(String.self, forKey: .timeZoneIdentifier)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -114,6 +120,7 @@ struct QuotaSnapshot: Codable, Equatable, Sendable {
             try container.encode(copilotWindows, forKey: .copilotWindows)
         }
         try container.encodeIfPresent(copilotPlanTitle, forKey: .copilotPlanTitle)
+        try container.encodeIfPresent(timeZoneIdentifier, forKey: .timeZoneIdentifier)
     }
 }
 

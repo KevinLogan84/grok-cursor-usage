@@ -61,14 +61,16 @@ struct PhoneScreen: View {
                     if !snapshotHasAnyService(snapshot) {
                         emptyPools
                     } else {
+                        let timeZone = activeTimeZone(for: snapshot)
                         if showsGrokOrCursor(snapshot) {
-                            subscriptionCard(snapshot)
+                            subscriptionCard(snapshot, timeZone: timeZone)
                         }
                         if showsService(.claude, in: snapshot), !snapshot.claudeWindows.isEmpty {
                             PlanUsagePhoneCard(
                                 title: snapshot.claudeCardTitle,
                                 windows: snapshot.claudeWindows,
-                                now: now
+                                now: now,
+                                timeZone: timeZone
                             )
                         }
                         if showsService(.gemini, in: snapshot) {
@@ -76,7 +78,8 @@ struct PhoneScreen: View {
                                 PlanUsagePhoneCard(
                                     title: section.title,
                                     windows: section.windows,
-                                    now: now
+                                    now: now,
+                                    timeZone: timeZone
                                 )
                             }
                         }
@@ -84,14 +87,16 @@ struct PhoneScreen: View {
                             PlanUsagePhoneCard(
                                 title: snapshot.openaiCardTitle,
                                 windows: snapshot.openaiWindows,
-                                now: now
+                                now: now,
+                                timeZone: timeZone
                             )
                         }
                         if showsService(.copilot, in: snapshot), !snapshot.copilotWindows.isEmpty {
                             PlanUsagePhoneCard(
                                 title: snapshot.copilotCardTitle,
                                 windows: snapshot.copilotWindows,
-                                now: now
+                                now: now,
+                                timeZone: timeZone
                             )
                         }
                     }
@@ -270,13 +275,21 @@ struct PhoneScreen: View {
         return false
     }
 
-    private func subscriptionCard(_ snapshot: QuotaSnapshot) -> some View {
+    private func activeTimeZone(for snapshot: QuotaSnapshot) -> TimeZone {
+        if let id = snapshot.timeZoneIdentifier, let zone = TimeZone(identifier: id) {
+            return zone
+        }
+        return appearance.resolvedTimeZone
+    }
+
+    private func subscriptionCard(_ snapshot: QuotaSnapshot, timeZone: TimeZone) -> some View {
         UltraUsagePhoneCard(
             bars: snapshot.bars,
             poolShares: snapshot.poolShares,
             grokEnabled: snapshot.enabledServices.isEmpty || snapshot.enabledServices.contains(.grok),
             cursorEnabled: snapshot.enabledServices.isEmpty || snapshot.enabledServices.contains(.cursor),
-            now: now
+            now: now,
+            timeZone: timeZone
         )
     }
 }
@@ -285,6 +298,7 @@ private struct PlanUsagePhoneCard<Window: PlanWindowReading>: View {
     let title: String
     let windows: [Window]
     let now: Date
+    let timeZone: TimeZone
 
     var body: some View {
         ViewerGlassCard {
@@ -362,7 +376,7 @@ private struct PlanUsagePhoneCard<Window: PlanWindowReading>: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            if let line = window.resetLine(at: now) {
+            if let line = window.resetLine(at: now, timeZone: timeZone) {
                 Text(line)
                     .font(.caption2)
                     .foregroundStyle(.primary)
@@ -382,6 +396,7 @@ private struct UltraUsagePhoneCard: View {
     var grokEnabled: Bool = true
     var cursorEnabled: Bool = true
     var now: Date
+    var timeZone: TimeZone = .current
 
     /// Blue, yellow, red. Grok is a meter of the same total, not a fourth share.
     private static let segmentOrder: [QuotaKind] = [.grokBot, .cursorModels, .otherModels]
@@ -553,25 +568,25 @@ private struct UltraUsagePhoneCard: View {
         return "Ultra usage, \(totalUsedText)"
     }
 
-    /// Ready pools that print as the same Chicago minute share one reset line.
+    /// Ready pools that print as the same minute in `timeZone` share one reset line.
     private var sharedReset: Date? {
         let resets = readySamples.compactMap(\.periodEnd)
         guard resets.count == readySamples.count,
-              QuotaParsing.subscriptionResetsShareOneLine(resets) else {
+              QuotaParsing.subscriptionResetsShareOneLine(resets, timeZone: timeZone) else {
             return nil
         }
         return resets.first
     }
 
-    /// The shared Chicago minute, or each distinct reset when the pools differ.
+    /// The shared minute, or each distinct reset when the pools differ.
     private var resetLines: [String] {
         if let reset = sharedReset {
-            return [QuotaParsing.subscriptionResetLine(reset: reset, now: now)]
+            return [QuotaParsing.subscriptionResetLine(reset: reset, now: now, timeZone: timeZone)]
         }
         var lines: [String] = []
         for sample in readySamples {
             guard let reset = sample.periodEnd else { continue }
-            let line = QuotaParsing.subscriptionResetLine(reset: reset, now: now)
+            let line = QuotaParsing.subscriptionResetLine(reset: reset, now: now, timeZone: timeZone)
             if !lines.contains(line) {
                 lines.append(line)
             }

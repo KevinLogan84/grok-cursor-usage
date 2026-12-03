@@ -162,6 +162,7 @@ final class StatusBarController {
             _ = model.appearance.preference
             _ = model.appearance.systemScheme
             _ = model.appearance.interfaceScale
+            _ = model.appearance.timeZoneIdentifier
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self else { return }
