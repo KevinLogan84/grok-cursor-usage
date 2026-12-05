@@ -589,23 +589,11 @@ final class QuotaMonitor {
         }
 
         bars = QuotaKind.subscriptionCases.compactMap { included[$0] }
-        let periodData: Data? = {
-            guard havePeriod, let period, case .success(let data) = period else { return nil }
-            return data
-        }()
-        let sandData: Data? = {
-            guard haveSand, let sand, case .payload(let data) = sand else { return nil }
-            return data
-        }()
         let billingData: Data? = {
             guard haveGrok, let grok, case .usage(let data) = grok else { return nil }
             return data
         }()
-        poolShares = QuotaParsing.explicitPoolShares(
-            periodJSON: periodData,
-            sandJSON: sandData,
-            billingJSON: billingData
-        ) ?? []
+        poolShares = QuotaParsing.explicitPoolShares(billingJSON: billingData) ?? []
 
         if !enabled.contains(.claude) {
             claudeWindows = []
