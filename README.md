@@ -13,7 +13,7 @@ A macOS menu bar app that shows how much of your AI subscriptions you have used 
   - **ChatGPT / Codex** (5-hour and weekly limits via Codex CLI)
   - **GitHub Copilot** (monthly premium requests via GitHub CLI / Copilot local auth)
 - **Built-in connection helpers.** Click any service in the **Services** tab to open the app, run the CLI sign-in command in Terminal, copy the command, or check connection status.
-- **Uniform meters & pace.** Every card shows percent used (green below 50%, yellow from 50%, red from 80%), whether you are under, on pace, or over pace for the window (under is green, on pace or <5% over is yellow, 5%+ over is red), and the exact reset countdown in Central Time.
+- **Uniform meters & pace.** Every card shows percent used (green below 50%, yellow from 50%, red from 80%), whether you are under, on pace, or over pace for the window (under is green, on pace or <5% over is yellow, 5%+ over is red), and the exact reset countdown in the time zone selected in Settings.
 - **Menu bar at a glance.** Shows the active service badge (`GRK`, `BLD`, `CLD`, `GEM`, `GPT`, `COP`), percent, and status dot.
 - **Spike Alerts.** Optional notifications when usage climbs during the day (once or at every step from 5% to 50%).
 - **No data collection. No login.** You never create an account or enter a password into this app.
