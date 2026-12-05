@@ -85,10 +85,9 @@ Building it requires a paid Apple Developer Program membership, your own bundle 
 
 1. Sign the Mac and iPhone into the same Apple ID.
 2. Create an iCloud container in Apple Developer (e.g., `iCloud.com.yourname.grokcursorusage`).
-3. Replace `iCloud.com.grokcursorusage` in:
+3. Replace `iCloud.com.grokcursorusage` with that container in both entitlements files:
    - `GrokCursorUsage/GrokCursorUsage.entitlements`
    - `GrokCursorUsageIOS/GrokCursorUsageIOS.entitlements`
-   - `Shared/QuotaSnapshot.swift` (`QuotaSnapshotCodec.iCloudContainerID`)
 4. Leave the key-value store identifier as `$(TeamIdentifierPrefix)com.grokcursorusage` in both entitlements files.
 5. Select the **GrokCursorUsageIOS** scheme, choose your iPhone, and press `⌘R` (requires iOS 26).
 
