@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-05
+
 ### Changed
 
 - README and Guide now say reset times and spike-alert days follow the time zone selected in Settings, not Central Time. Unused quota-bar and iCloud helpers were removed, Text Size is locked at the 0.9375 default, and scripts guard those cleanups.
@@ -92,7 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Spike Alerts start over when a pool resets during the day. A drop in usage, or a new billing period, becomes the new baseline, so later climbs are not measured against the reading from before the reset.
 - Grok usage reads the installed grok CLI version when it can, and falls back to the built-in version when it cannot. If xAI rejects that version as outdated, the app tries once more with a newer version, or the Grok row tells you to run `grok update` and then Refresh.
 
-[Unreleased]: https://github.com/KevinLogan84/grok-cursor-usage/compare/v2.2...HEAD
+[Unreleased]: https://github.com/KevinLogan84/grok-cursor-usage/compare/v2.2.1...HEAD
+[2.2.1]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v2.2.1
 [2.2]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v2.2
 [2.1.1]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v2.1.1
 [2.1]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v2.1
