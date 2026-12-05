@@ -2670,7 +2670,7 @@ struct QuotaTests {
         let productSum = try #require(QuotaParsing.productUsagePercent(config))
         #expect(abs(productSum - 21.1) < 0.001)
 
-        #expect(QuotaParsing.explicitPoolShares(periodJSON: period, sandJSON: sand, billingJSON: billing) == nil)
+        #expect(QuotaParsing.explicitPoolShares(billingJSON: billing) == nil)
         #expect(QuotaParsing.subscriptionKind(forProductName: "PRODUCT_GROK_BUILD") == nil)
         #expect(QuotaParsing.subscriptionKind(forProductName: "Chat") == nil)
 
@@ -2739,7 +2739,7 @@ struct QuotaTests {
         }
         """.data(using: .utf8)!
         let shares = try #require(
-            QuotaParsing.explicitPoolShares(periodJSON: period, sandJSON: sand, billingJSON: named)
+            QuotaParsing.explicitPoolShares(billingJSON: named)
         )
         #expect(shares.map(\.kind) == [.cursorModels, .otherModels, .grokBot])
         #expect(shares.map(\.percent) == [6.0, 5.0, 10.0])
@@ -2758,7 +2758,7 @@ struct QuotaTests {
           ]
         }
         """.data(using: .utf8)!
-        #expect(QuotaParsing.explicitPoolShares(periodJSON: nil, sandJSON: nil, billingJSON: partial) == nil)
+        #expect(QuotaParsing.explicitPoolShares(billingJSON: partial) == nil)
 
         let namedSources = QuotaRefreshSources(
             periodUsage: { .success(period) },
@@ -2772,43 +2772,16 @@ struct QuotaTests {
         #expect(namedMonitor.poolShares == shares)
     }
 
-    /// The 4-point floor still belongs to `visibleSegmentWidths`. The subscription
-    /// track uses `exactSegmentWidths`, so a 21% total stays 21% of the track.
+    /// A 2% pool stays 2% of the track. Nothing stretches a small mark to 4 points.
     @Test
-    func nonZeroSegmentsStayVisibleWithoutChangingPrintedPercents() {
+    func exactSegmentWidthsStayThePercentOfTheTrack() {
         let fractions = [2.0 / 100.0 / 3.0, 2.0 / 100.0 / 3.0, 0.0]
-        #expect(fractions[2] == 0)
         let usable = 220.0
-        let widths = QuotaParsing.visibleSegmentWidths(fractions: fractions, usable: usable)
-        #expect(widths.count == 3)
-        #expect(widths[0] >= QuotaParsing.visibleSegmentMinimum)
-        #expect(widths[1] >= QuotaParsing.visibleSegmentMinimum)
+        let widths = QuotaParsing.exactSegmentWidths(fractions: fractions, usable: usable)
         #expect(widths[2] == 0)
-        #expect(widths.reduce(0, +) <= usable + 0.001)
-
-        let crowded = QuotaParsing.visibleSegmentWidths(
-            fractions: [0.99, 0.005],
-            usable: 100
-        )
-        #expect(abs(crowded[0] - 96) < 0.001)
-        #expect(abs(crowded[1] - 4) < 0.001)
-        #expect(abs(crowded.reduce(0, +) - 100) < 0.001)
-
-        let full = QuotaParsing.visibleSegmentWidths(
-            fractions: [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
-            usable: usable
-        )
-        #expect(abs(full.reduce(0, +) - usable) < 0.001)
-        #expect(full.allSatisfy { $0 >= QuotaParsing.visibleSegmentMinimum })
-
-        let printed = QuotaParsing.percentBar(
-            kind: .grokBot,
-            usedPercent: 2,
-            subtitle: "",
-            detail: ""
-        )
-        #expect(printed.usedText == "2% used")
-        #expect(QuotaParsing.visibleSegmentMinimum == 4)
+        #expect(abs(widths[0] - fractions[0] * usable) < 0.001)
+        #expect(abs(widths[1] - fractions[1] * usable) < 0.001)
+        #expect(widths[0] < 4)
     }
 
     /// Reset lines format in the selected time zone with its abbreviation.

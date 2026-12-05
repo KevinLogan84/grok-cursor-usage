@@ -721,13 +721,7 @@ enum QuotaParsing {
     ///   headline and do add up. They are drawn here only when every row is
     ///   named Grok Bot, Cursor, or Other. Build, Chat, and the other grok
     ///   product names are not relabeled into those three apps.
-    static func explicitPoolShares(
-        periodJSON: Data?,
-        sandJSON: Data?,
-        billingJSON: Data?
-    ) -> [PoolShare]? {
-        _ = periodJSON
-        _ = sandJSON
+    static func explicitPoolShares(billingJSON: Data?) -> [PoolShare]? {
         guard let config = billingJSON.flatMap({ billingConfig(from: $0) }),
               let rows = config["productUsage"] as? [[String: Any]],
               !rows.isEmpty
@@ -761,45 +755,6 @@ enum QuotaParsing {
         default:
             return nil
         }
-    }
-
-    /// A non-zero segment is at least this many points on the 0–100% track
-    /// when the track can hold that floor for every non-zero segment.
-    /// The Ultra Usage track uses `exactSegmentWidths` instead, so a printed
-    /// percent is never drawn wider than that percent of the track.
-    static let visibleSegmentMinimum = 4.0
-
-    /// Point widths for `fractions` along a track of `usable` points.
-    /// Zero fractions stay at 0. A positive fraction is at least `minimum`
-    /// points, then shrunk only if those floors would overflow the track.
-    /// Does not change the percents printed next to the bar.
-    static func visibleSegmentWidths(
-        fractions: [Double],
-        usable: Double,
-        minimum: Double = visibleSegmentMinimum
-    ) -> [Double] {
-        guard usable > 0 else { return Array(repeating: 0, count: fractions.count) }
-        let positiveCount = fractions.reduce(0) { $0 + ($1 > 0 ? 1 : 0) }
-        guard positiveCount > 0 else { return Array(repeating: 0, count: fractions.count) }
-        let floor = min(max(0, minimum), usable / Double(positiveCount))
-        let widths = fractions.map { fraction -> Double in
-            guard fraction > 0 else { return 0 }
-            return max(floor, usable * fraction)
-        }
-        let sum = widths.reduce(0, +)
-        guard sum > usable + 0.000_001 else { return widths }
-
-        let protected = widths.map { $0 > 0 ? min($0, floor) : 0.0 }
-        let protectedSum = protected.reduce(0, +)
-        let flexible = zip(widths, protected).map { max(0, $0 - $1) }
-        let flexibleSum = flexible.reduce(0, +)
-        let flexibleBudget = max(0, usable - protectedSum)
-        guard flexibleSum > 0, flexibleBudget > 0 else {
-            let scale = usable / sum
-            return widths.map { $0 * scale }
-        }
-        let scale = flexibleBudget / flexibleSum
-        return zip(protected, flexible).map { $0 + $1 * scale }
     }
 
     private static func combinedPace(
