@@ -542,6 +542,7 @@ struct QuotaTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let store = AppearancePreferenceStore(defaults: defaults)
         #expect(store.interfaceScale == MenuMetrics.defaultScale)
+        #expect(MenuMetrics.defaultScale == 0.9375)
         #expect(MenuMetrics.percent(for: store.interfaceScale) == 100)
         #expect(MenuMetrics.percent(for: MenuMetrics.minimumScale) == 75)
         #expect(MenuMetrics.percent(for: MenuMetrics.maximumScale) == 125)
