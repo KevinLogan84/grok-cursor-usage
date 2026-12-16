@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.2] - 2026-12-16
+
+### Fixed
+
+- Hardened Grok CLI OIDC token refreshes by coordinating on `~/.grok/auth.json.lock` (`flock`) and atomically writing rotated access/refresh tokens back to `~/.grok/auth.json` (`0600`), preventing the app from revoking active `grok` terminal sessions.
+- Added HTTP 401/403 retry with forced token refresh, 1-time retry on transient network/5xx errors, `~/.local/bin/grok` discovery, live `version.json` cache invalidation, stale-JWT `state.vscdb` re-read for Grok Build, and automatic debounced refresh after macOS wake from sleep.
+
 ## [2.2.1] - 2026-12-05
 
 ### Changed
@@ -94,7 +101,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Spike Alerts start over when a pool resets during the day. A drop in usage, or a new billing period, becomes the new baseline, so later climbs are not measured against the reading from before the reset.
 - Grok usage reads the installed grok CLI version when it can, and falls back to the built-in version when it cannot. If xAI rejects that version as outdated, the app tries once more with a newer version, or the Grok row tells you to run `grok update` and then Refresh.
 
-[Unreleased]: https://github.com/KevinLogan84/grok-cursor-usage/compare/v2.2.1...HEAD
+[Unreleased]: https://github.com/KevinLogan84/grok-cursor-usage/compare/v2.2.2...HEAD
+[2.2.2]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v2.2.2
 [2.2.1]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v2.2.1
 [2.2]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v2.2
 [2.1.1]: https://github.com/KevinLogan84/grok-cursor-usage/releases/tag/v2.1.1
