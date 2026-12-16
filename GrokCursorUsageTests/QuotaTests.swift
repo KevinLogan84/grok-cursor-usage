@@ -3573,6 +3573,216 @@ private func hungCommandScript() throws -> URL {
         #expect(GeminiUsageCopy.cardTitle == "Gemini")
         #expect(OpenAIUsageCopy.cardTitle == "OpenAI")
     }
+
+    @Test
+    func grokCLIAuthPersistsRotatedRefreshTokenAtomicallyPreservingOtherFieldsAndPermissions() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("grok-persist-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let authURL = dir.appendingPathComponent("auth.json")
+        let initial: [String: Any] = [
+            "https://auth.x.ai::client-1": [
+                "key": "old-access",
+                "refresh_token": "old-refresh",
+                "expires_at": "2026-12-16T01:00:00Z",
+                "oidc_issuer": "https://auth.x.ai",
+                "oidc_client_id": "client-1",
+                "user_id": "user-123",
+                "email": "user@example.com",
+                "team_id": "team-9",
+            ],
+            "https://other.scope::client-2": [
+                "key": "untouched-key",
+                "refresh_token": "untouched-refresh",
+            ],
+        ]
+        let raw = try JSONSerialization.data(withJSONObject: initial, options: [.prettyPrinted])
+        try raw.write(to: authURL)
+
+        let entry = GrokCLIAuth.sessionEntry(from: initial)
+        #expect(entry.scopeKey == "https://auth.x.ai::client-1")
+        #expect(GrokCLIAuth.tokenEndpointURL(issuer: entry.issuer).absoluteString == "https://auth.x.ai/oauth2/token")
+        #expect(GrokCLIAuth.lockFileURL(for: authURL).lastPathComponent == "auth.json.lock")
+
+        let newExpiry = Date(timeIntervalSince1970: 1_800_000_000)
+        let refreshed = GrokQuotaClient.RefreshedToken(
+            accessToken: "new-access",
+            refreshToken: "new-rotated-refresh",
+            expiresAt: newExpiry
+        )
+        let ok = GrokCLIAuth.persistRefreshedToken(
+            refreshed,
+            to: authURL,
+            matchingScope: entry.scopeKey,
+            matchingRefreshToken: "old-refresh"
+        )
+        #expect(ok)
+
+        let savedRaw = try Data(contentsOf: authURL)
+        let saved = try #require(try JSONSerialization.jsonObject(with: savedRaw) as? [String: Any])
+        let updatedScope = try #require(saved["https://auth.x.ai::client-1"] as? [String: Any])
+        #expect(updatedScope["key"] as? String == "new-access")
+        #expect(updatedScope["refresh_token"] as? String == "new-rotated-refresh")
+        #expect(updatedScope["user_id"] as? String == "user-123")
+        #expect(updatedScope["email"] as? String == "user@example.com")
+        #expect(updatedScope["team_id"] as? String == "team-9")
+        #expect(updatedScope["oidc_client_id"] as? String == "client-1")
+        let parsedExpiry = try #require(QuotaParsing.parseISODate(updatedScope["expires_at"] as? String))
+        #expect(abs(parsedExpiry.timeIntervalSince(newExpiry)) < 1)
+
+        let sibling = try #require(saved["https://other.scope::client-2"] as? [String: Any])
+        #expect(sibling["key"] as? String == "untouched-key")
+        #expect(sibling["refresh_token"] as? String == "untouched-refresh")
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: authURL.path)
+        let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(mode == 0o600)
+    }
+
+    @Test
+    func grokCLIResolveSessionDoubleChecksDiskAfterLockAndAvoidsDuplicateRefresh() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("grok-race-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let authURL = dir.appendingPathComponent("auth.json")
+        let now = QuotaParsing.parseISODate("2026-12-16T12:00:00Z")!
+        let initial: [String: Any] = [
+            "https://auth.x.ai::client-1": [
+                "key": "stale-access",
+                "refresh_token": "single-use-refresh-1",
+                "expires_at": "2026-12-16T11:00:00Z",
+                "oidc_issuer": "https://auth.x.ai",
+                "oidc_client_id": "client-1",
+                "user_id": "u-1",
+            ],
+        ]
+        try JSONSerialization.data(withJSONObject: initial, options: [.prettyPrinted]).write(to: authURL)
+
+        let refreshCalls = CallLog()
+        @Sendable func resolveOne() async -> GrokQuotaClient.CLISession? {
+            await GrokQuotaClient.resolveSession(
+                authURLs: [authURL],
+                now: now,
+                refreshToken: { sentRefresh, clientID, endpoint in
+                    #expect(sentRefresh == "single-use-refresh-1")
+                    #expect(clientID == "client-1")
+                    #expect(endpoint.absoluteString == "https://auth.x.ai/oauth2/token")
+                    refreshCalls.add("refresh")
+                    try? await Task.sleep(for: .milliseconds(40))
+                    return GrokQuotaClient.RefreshedToken(
+                        accessToken: "fresh-access-1",
+                        refreshToken: "single-use-refresh-2",
+                        expiresAt: now.addingTimeInterval(3600)
+                    )
+                }
+            )
+        }
+
+        async let first = resolveOne()
+        async let second = resolveOne()
+        let (a, b) = await (first, second)
+        #expect(a?.token == "fresh-access-1")
+        #expect(b?.token == "fresh-access-1")
+        #expect(a?.userID == "u-1")
+        #expect(refreshCalls.entries.count == 1)
+
+        let diskRaw = try Data(contentsOf: authURL)
+        let disk = try #require(try JSONSerialization.jsonObject(with: diskRaw) as? [String: Any])
+        let entry = GrokCLIAuth.sessionEntry(from: disk)
+        #expect(entry.token == "fresh-access-1")
+        #expect(entry.refresh == "single-use-refresh-2")
+    }
+
+    @Test
+    func grokCLIBillingRetriesOnceOn401WithForcedRefresh() async {
+        let calls = CallLog()
+        let result = await GrokQuotaClient.billingFetchWithAuthRetry(
+            initialSession: GrokQuotaClient.CLISession(token: "revoked-tok", userID: "u-1"),
+            headerVersion: "1.0.112",
+            redetect: { "1.0.112" },
+            loadFreshSession: { rejected in
+                #expect(rejected == "revoked-tok")
+                return GrokQuotaClient.CLISession(token: "fresh-tok", userID: "u-1")
+            },
+            perform: { session, version in
+                calls.add("\(session.token)@\(version)")
+                if session.token == "revoked-tok" {
+                    return GrokBillingHTTPResult(statusCode: 401, body: Data("unauthorized".utf8))
+                }
+                return GrokBillingHTTPResult(
+                    statusCode: 200,
+                    body: Data(#"{"config":{"creditUsagePercent":5}}"#.utf8)
+                )
+            }
+        )
+        #expect(result == .usage(Data(#"{"config":{"creditUsagePercent":5}}"#.utf8)))
+        #expect(calls.entries == ["revoked-tok@1.0.112", "fresh-tok@1.0.112"])
+    }
+
+    @Test
+    func grokCLIVersionIncludesLocalBinAndReactsToVersionFileUpdates() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("grok-ver-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let urls = GrokCLIVersion.executableURLs(environment: [:], userHome: root)
+        #expect(urls.contains(root.appendingPathComponent(".local/bin/grok")))
+
+        let cache = GrokCLIVersionCache()
+        let t1 = Date(timeIntervalSince1970: 1_700_000_000)
+        let t2 = t1.addingTimeInterval(60)
+        let v1 = await cache.resolved(versionFileModificationDate: t1) {
+            "1.0.112"
+        }
+        let v1Again = await cache.resolved(versionFileModificationDate: t1) {
+            "9.9.9"
+        }
+        let v2 = await cache.resolved(versionFileModificationDate: t2) {
+            "1.0.113"
+        }
+        #expect(v1 == "1.0.112")
+        #expect(v1Again == "1.0.112")
+        #expect(v2 == "1.0.113")
+    }
+
+    @Test
+    func cursorQuotaClientRereadsStateDBWhenCachedJWTExpires() async throws {
+        let db = FileManager.default.temporaryDirectory
+            .appendingPathComponent("grok-jwt-reread-\(UUID().uuidString).vscdb")
+        #expect(FileManager.default.createFile(atPath: db.path, contents: Data()))
+        defer { try? FileManager.default.removeItem(at: db) }
+
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let expiredJWT = cursorJWT(exp: 1_700_000_000)
+        let freshJWT = cursorJWT(exp: 1_800_000_000)
+        let tokens = TokenSequence([expiredJWT, freshJWT])
+        let reads = CallLog()
+        let sent = CallLog()
+        let okBody = Data(#"{"planUsage":{"autoPercentUsed":12,"apiPercentUsed":4}}"#.utf8)
+
+        let result = await CursorQuotaClient.fetchDashboard(
+            method: "GetCurrentPeriodUsage",
+            cache: CursorAccessTokenCache(),
+            database: db,
+            now: now,
+            readToken: { _ in
+                reads.add("read")
+                return tokens.next()
+            },
+            perform: { token in
+                sent.add(token)
+                return CursorHTTPResponse(statusCode: 200, body: okBody)
+            }
+        )
+        #expect(result == .success(okBody))
+        #expect(reads.entries.count == 2)
+        #expect(sent.entries == [freshJWT])
+    }
 }
 
 private final class CallRecorder: @unchecked Sendable {

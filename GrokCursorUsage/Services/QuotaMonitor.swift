@@ -1,5 +1,8 @@
 import Foundation
 import Observation
+#if os(macOS)
+import AppKit
+#endif
 
 struct QuotaRefreshSources: Sendable {
     var periodUsage: @Sendable () async -> CursorDashboardResult
@@ -123,6 +126,10 @@ final class QuotaMonitor {
     private let fetchTimeout: Duration
     private var timer: Timer?
     private var windowResetRefresh: Task<Void, Never>?
+    #if os(macOS)
+    private var wakeObserver: (any NSObjectProtocol)?
+    private var wakeRefreshTask: Task<Void, Never>?
+    #endif
     private var menuBarFocus: QuotaMenuBarFocus
 
     init(
@@ -167,6 +174,19 @@ final class QuotaMonitor {
         if let timer {
             RunLoop.main.add(timer, forMode: .common)
         }
+        #if os(macOS)
+        if wakeObserver == nil {
+            wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.scheduleWakeRefresh()
+                }
+            }
+        }
+        #endif
     }
 
     func stop() {
@@ -174,7 +194,26 @@ final class QuotaMonitor {
         timer = nil
         windowResetRefresh?.cancel()
         windowResetRefresh = nil
+        #if os(macOS)
+        wakeRefreshTask?.cancel()
+        wakeRefreshTask = nil
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+        #endif
     }
+
+    #if os(macOS)
+    private func scheduleWakeRefresh() {
+        wakeRefreshTask?.cancel()
+        wakeRefreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3))
+            guard !Task.isCancelled else { return }
+            await self?.refresh()
+        }
+    }
+    #endif
 
     /// Call after toggling a service on or off so disabled cards disappear immediately
     /// and newly enabled services show a loading state and refresh right away.

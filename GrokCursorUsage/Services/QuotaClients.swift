@@ -1688,6 +1688,25 @@ enum CursorQuotaClient {
                 case .missing:
                     return .noToken
                 case .expired:
+                    if allowReread {
+                        let refreshed = await opened(await load(force: true))
+                        switch refreshed {
+                        case .timedOut:
+                            return .expired(nil)
+                        case .missing:
+                            return .noToken
+                        case .keychainDenied:
+                            return .keychainDenied
+                        case .keychainMissing:
+                            return .keychainMissing
+                        case .keychainLocked:
+                            return .keychainLocked
+                        case .token(let newToken):
+                            if newToken != token {
+                                return await finish(.token(newToken), allowReread: false)
+                            }
+                        }
+                    }
                     return .expired(nil)
                 case .present:
                     guard let response = await send(token) else { return .failed(nil) }
@@ -1772,17 +1791,27 @@ enum CursorQuotaClient {
             profile: profile
         )
         #if canImport(Network)
+        if let response = await CursorHTTP1Transport.send(request) {
+            return response
+        }
+        try? await Task.sleep(for: .milliseconds(1500))
         return await CursorHTTP1Transport.send(request)
         #else
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse
-        else { return nil }
-        return CursorHTTPResponse(
-            statusCode: http.statusCode,
-            body: data,
-            contentType: http.value(forHTTPHeaderField: "Content-Type"),
-            contentEncoding: http.value(forHTTPHeaderField: "Content-Encoding")
-        )
+        for attempt in 0..<2 {
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               let http = response as? HTTPURLResponse {
+                return CursorHTTPResponse(
+                    statusCode: http.statusCode,
+                    body: data,
+                    contentType: http.value(forHTTPHeaderField: "Content-Type"),
+                    contentEncoding: http.value(forHTTPHeaderField: "Content-Encoding")
+                )
+            }
+            if attempt == 0 {
+                try? await Task.sleep(for: .milliseconds(1500))
+            }
+        }
+        return nil
         #endif
     }
 }
@@ -1875,6 +1904,17 @@ private final class HTTP1Box: @unchecked Sendable {
 /// `GROK_AUTH_JSON` is an optional explicit file override. `auth.json.lock` is not a
 /// credential. Grok Bot cookies and "Grok Bot Safe Storage" are never read.
 enum GrokCLIAuth {
+    struct SessionEntry: Sendable, Equatable {
+        var token: String?
+        var refresh: String?
+        var clientID: String?
+        var issuer: String?
+        var userID: String?
+        var expiresAt: Date?
+        var scopeKey: String?
+        var usesAccessTokenKey: Bool
+    }
+
     static func homeDirectory(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         userHome: URL = FileManager.default.homeDirectoryForCurrentUser
@@ -1900,31 +1940,72 @@ enum GrokCLIAuth {
         return urls.filter { seen.insert($0.standardizedFileURL.path).inserted }
     }
 
-    static func sessionFields(from root: [String: Any]) -> (token: String?, refresh: String?, clientID: String?, userID: String?) {
-        var token: String?
-        var refresh: String?
-        var clientID: String?
-        var userID: String?
-        func take(_ entry: [String: Any]) {
-            if token == nil {
-                token = (entry["key"] as? String) ?? (entry["access_token"] as? String)
-            }
-            if refresh == nil { refresh = entry["refresh_token"] as? String }
-            if clientID == nil { clientID = entry["oidc_client_id"] as? String }
-            if userID == nil {
-                let candidate = (entry["user_id"] as? String) ?? (entry["userId"] as? String)
-                if let candidate, !candidate.isEmpty {
-                    userID = candidate
+    static func lockFileURL(for authURL: URL) -> URL {
+        authURL.deletingLastPathComponent().appendingPathComponent(authURL.lastPathComponent + ".lock")
+    }
+
+    static func tokenEndpointURL(issuer: String?) -> URL {
+        let fallback = URL(string: "https://auth.x.ai/oauth2/token")!
+        guard var raw = issuer?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return fallback
+        }
+        while raw.hasSuffix("/") {
+            raw.removeLast()
+        }
+        guard let base = URL(string: raw),
+              base.scheme?.lowercased() == "https",
+              base.host != nil
+        else { return fallback }
+        return base.appendingPathComponent("oauth2").appendingPathComponent("token")
+    }
+
+    static func sessionEntry(from root: [String: Any]) -> SessionEntry {
+        func parseDict(_ dict: [String: Any], scopeKey: String?) -> SessionEntry {
+            let rawKey = (dict["key"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let rawAccess = (dict["access_token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let token = rawKey ?? rawAccess
+            let refresh = (dict["refresh_token"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let clientID = (dict["oidc_client_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let issuer = (dict["oidc_issuer"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let userID = ((dict["user_id"] as? String) ?? (dict["userId"] as? String))
+                .flatMap { $0.isEmpty ? nil : $0 }
+            let expiresAt = (dict["expires_at"] as? String).flatMap { QuotaParsing.parseISODate($0) }
+            return SessionEntry(
+                token: token,
+                refresh: refresh,
+                clientID: clientID,
+                issuer: issuer,
+                userID: userID,
+                expiresAt: expiresAt,
+                scopeKey: scopeKey,
+                usesAccessTokenKey: rawKey == nil && rawAccess != nil
+            )
+        }
+
+        var result = parseDict(root, scopeKey: nil)
+        if result.token == nil && result.refresh == nil {
+            for key in root.keys.sorted() {
+                guard let child = root[key] as? [String: Any] else { continue }
+                let candidate = parseDict(child, scopeKey: key)
+                if candidate.token != nil || candidate.refresh != nil {
+                    result.token = candidate.token
+                    result.refresh = candidate.refresh
+                    if result.clientID == nil { result.clientID = candidate.clientID }
+                    if result.issuer == nil { result.issuer = candidate.issuer }
+                    if result.userID == nil { result.userID = candidate.userID }
+                    if result.expiresAt == nil { result.expiresAt = candidate.expiresAt }
+                    result.scopeKey = candidate.scopeKey
+                    result.usesAccessTokenKey = candidate.usesAccessTokenKey
+                    break
                 }
             }
         }
-        take(root)
-        for value in root.values {
-            if let entry = value as? [String: Any] {
-                take(entry)
-            }
-        }
-        return (token, refresh, clientID, userID)
+        return result
+    }
+
+    static func sessionFields(from root: [String: Any]) -> (token: String?, refresh: String?, clientID: String?, userID: String?) {
+        let entry = sessionEntry(from: root)
+        return (entry.token, entry.refresh, entry.clientID, entry.userID)
     }
 
     static func hasSessionLogin(
@@ -1941,6 +2022,141 @@ enum GrokCLIAuth {
             }
         }
         return false
+    }
+
+    /// Coordinates with `grok` CLI's `flock` on `auth.json.lock`. Never unlinks the lock file.
+    static func withFileLock<T: Sendable>(
+        for authURL: URL,
+        timeout: TimeInterval = 10,
+        body: @Sendable () async -> T
+    ) async -> T {
+        #if canImport(Darwin)
+        let lockURL = lockFileURL(for: authURL)
+        let fd = Darwin.open(lockURL.path, O_CREAT | O_RDWR, mode_t(0o600))
+        guard fd >= 0 else {
+            return await body()
+        }
+        var locked = false
+        let deadline = Date.now.addingTimeInterval(max(0.1, timeout))
+        while true {
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                locked = true
+                break
+            }
+            if Darwin.errno == EINTR {
+                continue
+            }
+            if Darwin.errno != EWOULDBLOCK || Date.now >= deadline {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        if locked {
+            defer {
+                _ = flock(fd, LOCK_UN)
+                _ = Darwin.close(fd)
+            }
+            return await body()
+        }
+        _ = Darwin.close(fd)
+        return await body()
+        #else
+        return await body()
+        #endif
+    }
+
+    /// Writes a newly refreshed access + rotated refresh token back into `auth.json`
+    /// atomically with mode `0600`, preserving every sibling scope and field.
+    @discardableResult
+    static func persistRefreshedToken(
+        _ refreshed: GrokQuotaClient.RefreshedToken,
+        to authURL: URL,
+        matchingScope scopeKey: String?,
+        matchingRefreshToken oldRefresh: String
+    ) -> Bool {
+        guard let raw = try? Data(contentsOf: authURL),
+              var root = try? JSONSerialization.jsonObject(with: raw) as? [String: Any]
+        else { return false }
+
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let formattedExpiry = iso.string(from: refreshed.expiresAt)
+
+        func apply(to entry: inout [String: Any]) {
+            if entry["key"] != nil || entry["access_token"] == nil {
+                entry["key"] = refreshed.accessToken
+            } else {
+                entry["access_token"] = refreshed.accessToken
+            }
+            entry["refresh_token"] = refreshed.refreshToken
+            entry["expires_at"] = formattedExpiry
+        }
+
+        if let scopeKey, var scoped = root[scopeKey] as? [String: Any] {
+            apply(to: &scoped)
+            root[scopeKey] = scoped
+        } else if (root["refresh_token"] as? String) == oldRefresh
+                    || root["key"] != nil
+                    || root["access_token"] != nil {
+            apply(to: &root)
+        } else if let matchedKey = root.keys.sorted().first(where: { key in
+            (root[key] as? [String: Any])?["refresh_token"] as? String == oldRefresh
+        }), var scoped = root[matchedKey] as? [String: Any] {
+            apply(to: &scoped)
+            root[matchedKey] = scoped
+        } else {
+            return false
+        }
+
+        guard let encoded = try? JSONSerialization.data(
+            withJSONObject: root,
+            options: [.prettyPrinted, .sortedKeys]
+        ) else { return false }
+
+        #if canImport(Darwin)
+        let dir = authURL.deletingLastPathComponent()
+        let tempURL = dir.appendingPathComponent(".auth.json.tmp.\(UUID().uuidString)")
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_TRUNC, mode_t(0o600))
+        guard fd >= 0 else { return false }
+
+        var writeOK = false
+        defer {
+            if !writeOK {
+                _ = Darwin.unlink(tempURL.path)
+            }
+        }
+        _ = Darwin.fchmod(fd, mode_t(0o600))
+        let wroteBytes = encoded.withUnsafeBytes { rawBuffer -> Bool in
+            guard let base = rawBuffer.baseAddress else { return true }
+            var offset = 0
+            while offset < rawBuffer.count {
+                let n = Darwin.write(fd, base.advanced(by: offset), rawBuffer.count - offset)
+                if n > 0 {
+                    offset += n
+                } else if n < 0 && Darwin.errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        guard wroteBytes, Darwin.fsync(fd) == 0 else {
+            _ = Darwin.close(fd)
+            return false
+        }
+        guard Darwin.close(fd) == 0 else { return false }
+        guard Darwin.rename(tempURL.path, authURL.path) == 0 else { return false }
+        writeOK = true
+        return true
+        #else
+        do {
+            try encoded.write(to: authURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+        #endif
     }
 }
 
@@ -2028,6 +2244,14 @@ enum GrokCLIVersion {
             }
         }
         return nil
+    }
+
+    static func versionFileModificationDate(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Date? {
+        let url = versionFileURL(environment: environment, userHome: userHome)
+        return (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
     }
 
     static func isNewer(_ lhs: String, than rhs: String) -> Bool {
@@ -2147,6 +2371,7 @@ enum GrokCLIVersion {
                 urls.append(URL(fileURLWithPath: String(directory), isDirectory: true).appendingPathComponent("grok"))
             }
         }
+        urls.append(userHome.appendingPathComponent(".local/bin/grok"))
         urls.append(userHome.appendingPathComponent(".grok/bin/grok"))
         urls.append(URL(fileURLWithPath: "/opt/homebrew/bin/grok"))
         urls.append(URL(fileURLWithPath: "/usr/local/bin/grok"))
@@ -2180,26 +2405,74 @@ enum GrokCLIVersion {
 
 actor GrokCLIVersionCache {
     private var header: String?
+    private var lastVersionFileMtime: Date?
 
-    func current() -> String? { header }
+    func current(versionFileModificationDate: Date? = nil) -> String? {
+        guard lastVersionFileMtime == versionFileModificationDate else { return nil }
+        return header
+    }
 
-    func set(_ version: String) { header = version }
+    func set(_ version: String, versionFileModificationDate: Date? = nil) {
+        header = version
+        lastVersionFileMtime = versionFileModificationDate
+    }
 
-    /// Remembers the first resolved header so later polls skip `grok --version`.
-    func resolved(_ resolve: @Sendable () -> String) -> String {
-        if let header { return header }
+    /// Remembers the resolved header until `version.json` changes on disk.
+    func resolved(
+        versionFileModificationDate: Date? = nil,
+        _ resolve: @Sendable () -> String
+    ) -> String {
+        if let header, lastVersionFileMtime == versionFileModificationDate {
+            return header
+        }
         let value = resolve()
         header = value
+        lastVersionFileMtime = versionFileModificationDate
         return value
+    }
+}
+
+private actor GrokAuthRefreshCoordinator {
+    private var lockedKeys: Set<String> = []
+    private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    func run(
+        for authURL: URL,
+        operation: @escaping @Sendable () async -> GrokQuotaClient.CLISession?
+    ) async -> GrokQuotaClient.CLISession? {
+        let key = authURL.standardizedFileURL.path
+        if lockedKeys.contains(key) {
+            await withCheckedContinuation { continuation in
+                waiters[key, default: []].append(continuation)
+            }
+        } else {
+            lockedKeys.insert(key)
+        }
+        defer { release(key) }
+        return await operation()
+    }
+
+    private func release(_ key: String) {
+        if var queue = waiters[key], !queue.isEmpty {
+            let next = queue.removeFirst()
+            if queue.isEmpty {
+                waiters.removeValue(forKey: key)
+            } else {
+                waiters[key] = queue
+            }
+            next.resume()
+        } else {
+            lockedKeys.remove(key)
+        }
     }
 }
 
 enum GrokQuotaClient {
     /// Fallback `x-grok-client-version` when the installed grok CLI can't be read.
-    /// This is the grok CLI release current with Grok 4.7 (`@xai-official/grok` 1.0.40).
-    static let cliClientVersion = "1.0.40"
+    static let cliClientVersion = "1.0.112"
 
     private static let versionCache = GrokCLIVersionCache()
+    private static let refreshCoordinator = GrokAuthRefreshCoordinator()
 
     static func hasSessionLogin() -> Bool {
         GrokCLIAuth.hasSessionLogin()
@@ -2253,26 +2526,83 @@ enum GrokQuotaClient {
         return .outdatedClient
     }
 
+    private final class AuthRejectionFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var rejected = false
+        func markRejected() {
+            lock.lock()
+            rejected = true
+            lock.unlock()
+        }
+        var didReject: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return rejected
+        }
+    }
+
+    static func billingFetchWithAuthRetry(
+        initialSession: CLISession,
+        headerVersion: String,
+        redetect: @Sendable () -> String?,
+        loadFreshSession: @Sendable (String) async -> CLISession?,
+        perform: @Sendable (CLISession, String) async -> GrokBillingHTTPResult?,
+        remember: @Sendable (String) async -> Void = { _ in }
+    ) async -> GrokBillingFetch {
+        let authFlag = AuthRejectionFlag()
+        let first = await billingFetch(
+            headerVersion: headerVersion,
+            redetect: redetect,
+            perform: { version in
+                let response = await perform(initialSession, version)
+                if let response, response.statusCode == 401 || response.statusCode == 403 {
+                    authFlag.markRejected()
+                }
+                return response
+            },
+            remember: remember
+        )
+        if case .usage = first { return first }
+        if case .outdatedClient = first { return first }
+        guard authFlag.didReject,
+              let refreshedSession = await loadFreshSession(initialSession.token),
+              refreshedSession.token != initialSession.token
+        else { return first }
+        return await billingFetch(
+            headerVersion: headerVersion,
+            redetect: redetect,
+            perform: { version in
+                await perform(refreshedSession, version)
+            },
+            remember: remember
+        )
+    }
+
     private static func fetchCLIBilling() async -> GrokBillingFetch {
         guard let session = await cliSession() else { return .unavailable }
         let header = await headerVersion()
-        return await billingFetch(
+        return await billingFetchWithAuthRetry(
+            initialSession: session,
             headerVersion: header,
             redetect: { GrokCLIVersion.installedVersion() },
-            perform: { version in
-                await billingHTTP(session: session, version: version)
+            loadFreshSession: { rejectedToken in
+                await cliSession(forceRefreshRejecting: rejectedToken)
+            },
+            perform: { activeSession, version in
+                await billingHTTP(session: activeSession, version: version)
             },
             remember: { version in
-                await versionCache.set(version)
+                let mtime = GrokCLIVersion.versionFileModificationDate()
+                await versionCache.set(version, versionFileModificationDate: mtime)
             }
         )
     }
 
     private static func headerVersion() async -> String {
-        if let cached = await versionCache.current() { return cached }
-        let resolved = GrokCLIVersion.headerValue(detected: GrokCLIVersion.installedVersion())
-        await versionCache.set(resolved)
-        return resolved
+        let mtime = GrokCLIVersion.versionFileModificationDate()
+        return await versionCache.resolved(versionFileModificationDate: mtime) {
+            GrokCLIVersion.headerValue(detected: GrokCLIVersion.installedVersion())
+        }
     }
 
     private static func billingHTTP(session: CLISession, version: String) async -> GrokBillingHTTPResult? {
@@ -2288,48 +2618,127 @@ enum GrokQuotaClient {
             request.setValue(userID, forHTTPHeaderField: "x-userid")
         }
         request.timeoutInterval = 20
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse
-        else { return nil }
-        return GrokBillingHTTPResult(statusCode: http.statusCode, body: data)
+        for attempt in 0..<2 {
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               let http = response as? HTTPURLResponse {
+                if (500...599).contains(http.statusCode), attempt == 0 {
+                    try? await Task.sleep(for: .milliseconds(1500))
+                    continue
+                }
+                return GrokBillingHTTPResult(statusCode: http.statusCode, body: data)
+            }
+            if attempt == 0 {
+                try? await Task.sleep(for: .milliseconds(1500))
+            }
+        }
+        return nil
     }
 
-    /// A refreshed token is never written back into the CLI's `auth.json` (that file
-    /// belongs to the grok CLI), so it is remembered here. Without this every
-    /// poll after the stored token expired would hit auth.x.ai again,
-    /// and a rotated refresh token would be lost.
+    /// Fallback in-memory cache used only if disk write-back to `auth.json` fails
+    /// (for example, on a read-only filesystem). Normal refreshes persist back into
+    /// `auth.json` under `auth.json.lock` so rotated refresh tokens stay in sync with `grok` CLI.
     private static let refreshedTokens = RefreshedTokenCache()
 
-    private struct CLISession: Sendable {
+    struct CLISession: Sendable, Equatable {
         var token: String
         var userID: String?
     }
 
-    private static func cliSession() async -> CLISession? {
-        let urls = GrokCLIAuth.authFileURLs()
+    private static func cliSession(forceRefreshRejecting: String? = nil) async -> CLISession? {
+        await resolveSession(
+            authURLs: GrokCLIAuth.authFileURLs(),
+            forceRefreshRejecting: forceRefreshRejecting,
+            now: .now,
+            refreshToken: { refreshToken, clientID, tokenURL in
+                await refreshAccessToken(refreshToken: refreshToken, clientID: clientID, tokenURL: tokenURL)
+            }
+        )
+    }
+
+    static func resolveSession(
+        authURLs: [URL],
+        forceRefreshRejecting: String? = nil,
+        now: Date = .now,
+        refreshToken: @escaping @Sendable (String, String, URL) async -> RefreshedToken?
+    ) async -> CLISession? {
         var sawAuthFile = false
-        for authURL in urls {
+        for authURL in authURLs {
             guard FileManager.default.fileExists(atPath: authURL.path) else { continue }
             sawAuthFile = true
             guard let raw = try? Data(contentsOf: authURL),
                   let root = try? JSONSerialization.jsonObject(with: raw) as? [String: Any]
             else { continue }
-            let fields = GrokCLIAuth.sessionFields(from: root)
-            if let refresh = fields.refresh, let clientID = fields.clientID, shouldRefresh(root: root) {
-                let cached = await refreshedTokens.entry(for: refresh)
-                if let cached, cached.expiresAt.timeIntervalSinceNow > 120 {
-                    return CLISession(token: cached.accessToken, userID: fields.userID)
+
+            let entry = GrokCLIAuth.sessionEntry(from: root)
+            let tokenRejected = entry.token != nil && entry.token == forceRefreshRejecting
+            let needsRefresh = shouldRefresh(root: root, now: now) || tokenRejected || entry.token == nil
+
+            if let token = entry.token, !token.isEmpty, !needsRefresh {
+                return CLISession(token: token, userID: entry.userID)
+            }
+
+            if entry.refresh != nil, entry.clientID != nil, needsRefresh {
+                let lockedSession = await refreshCoordinator.run(for: authURL) {
+                    await GrokCLIAuth.withFileLock(for: authURL) {
+                        guard let latestRaw = try? Data(contentsOf: authURL),
+                              let latestRoot = try? JSONSerialization.jsonObject(with: latestRaw) as? [String: Any]
+                        else { return nil }
+                        let latest = GrokCLIAuth.sessionEntry(from: latestRoot)
+                        let latestRejected = latest.token != nil && latest.token == forceRefreshRejecting
+                        let latestNeedsRefresh = shouldRefresh(root: latestRoot, now: now)
+                            || latestRejected
+                            || latest.token == nil
+
+                        if let freshToken = latest.token, !freshToken.isEmpty, !latestNeedsRefresh {
+                            return CLISession(token: freshToken, userID: latest.userID)
+                        }
+
+                        guard let latestRefresh = latest.refresh,
+                              let latestClientID = latest.clientID
+                        else {
+                            if let freshToken = latest.token, !freshToken.isEmpty, !latestRejected {
+                                return CLISession(token: freshToken, userID: latest.userID)
+                            }
+                            return nil
+                        }
+
+                        if let cached = await refreshedTokens.entry(for: latestRefresh),
+                           cached.expiresAt.timeIntervalSince(now) > 120,
+                           cached.accessToken != forceRefreshRejecting {
+                            _ = GrokCLIAuth.persistRefreshedToken(
+                                cached,
+                                to: authURL,
+                                matchingScope: latest.scopeKey,
+                                matchingRefreshToken: latestRefresh
+                            )
+                            return CLISession(token: cached.accessToken, userID: latest.userID)
+                        }
+
+                        let sentRefresh = (await refreshedTokens.entry(for: latestRefresh))?.refreshToken ?? latestRefresh
+                        let endpoint = GrokCLIAuth.tokenEndpointURL(issuer: latest.issuer)
+                        if let refreshed = await refreshToken(sentRefresh, latestClientID, endpoint) {
+                            let persisted = GrokCLIAuth.persistRefreshedToken(
+                                refreshed,
+                                to: authURL,
+                                matchingScope: latest.scopeKey,
+                                matchingRefreshToken: latestRefresh
+                            )
+                            await refreshedTokens.store(refreshed, for: refreshed.refreshToken)
+                            if !persisted {
+                                await refreshedTokens.store(refreshed, for: latestRefresh)
+                            }
+                            return CLISession(token: refreshed.accessToken, userID: latest.userID)
+                        }
+                        return nil
+                    }
                 }
-                if let refreshed = await refreshAccessToken(
-                    refreshToken: cached?.refreshToken ?? refresh,
-                    clientID: clientID
-                ) {
-                    await refreshedTokens.store(refreshed, for: refresh)
-                    return CLISession(token: refreshed.accessToken, userID: fields.userID)
+                if let lockedSession {
+                    return lockedSession
                 }
             }
-            if let token = fields.token {
-                return CLISession(token: token, userID: fields.userID)
+
+            if let token = entry.token, !token.isEmpty, !tokenRejected {
+                return CLISession(token: token, userID: entry.userID)
             }
         }
         if !sawAuthFile {
@@ -2385,19 +2794,34 @@ enum GrokQuotaClient {
         }
     }
 
-    private static func refreshAccessToken(refreshToken: String, clientID: String) async -> RefreshedToken? {
-        var request = URLRequest(url: URL(string: "https://auth.x.ai/oauth2/token")!)
+    private static func refreshAccessToken(
+        refreshToken: String,
+        clientID: String,
+        tokenURL: URL = URL(string: "https://auth.x.ai/oauth2/token")!
+    ) async -> RefreshedToken? {
+        var request = URLRequest(url: tokenURL)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         let body = "grant_type=refresh_token&refresh_token=\(urlEncode(refreshToken))&client_id=\(urlEncode(clientID))"
         request.httpBody = Data(body.utf8)
         request.timeoutInterval = 15
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200..<300).contains(http.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
-        return RefreshedToken.parse(json, sentRefreshToken: refreshToken)
+        for attempt in 0..<2 {
+            if let (data, response) = try? await URLSession.shared.data(for: request),
+               let http = response as? HTTPURLResponse {
+                if (500...599).contains(http.statusCode), attempt == 0 {
+                    try? await Task.sleep(for: .milliseconds(1500))
+                    continue
+                }
+                guard (200..<300).contains(http.statusCode),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                else { return nil }
+                return RefreshedToken.parse(json, sentRefreshToken: refreshToken)
+            }
+            if attempt == 0 {
+                try? await Task.sleep(for: .milliseconds(1500))
+            }
+        }
+        return nil
     }
 
     private static func urlEncode(_ value: String) -> String {
