@@ -3581,11 +3581,29 @@ private func hungCommandScript() throws -> URL {
         #expect(GeminiAppUsageParsing.parse(from: Data(#"[{"data":{"viewer":null}}]"#.utf8), now: now) == .signedOut)
     }
 
-    @Test func geminiAppClientFallsBackAcrossAccountSlotsAndDetectsRedirects() async {
+    @Test func geminiAppClientFallsBackAcrossAccountSlotsAndDetectsRedirects() async throws {
         let suite = "com.grokcursorusage.tests.geminiApp.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
+
+        let url = try #require(GeminiAppQuotaClient.requestURL(prefix: ""))
+        #expect(url.query?.contains("query_signature=2%2F5lDNmBrHIZkSoin7wYb4bP%2FSTTnKMgWgTsrorauoKeg%3D") == true)
+        #expect(url.query?.contains("variables=%7B%22g1Request%22") == true)
+
+        #expect(GeminiAppBrowserCookies.isAllowedHost("gemini.google.com"))
+        #expect(GeminiAppBrowserCookies.isAllowedHost(".gemini.google.com"))
+        #expect(GeminiAppBrowserCookies.isAllowedHost("google.com"))
+        #expect(GeminiAppBrowserCookies.isAllowedHost(".google.com"))
+        #expect(GeminiAppBrowserCookies.isAllowedHost("mail.google.com") == false)
+        #expect(GeminiAppBrowserCookies.isAllowedHost("accounts.google.com") == false)
+        #expect(GeminiAppBrowserCookies.isAllowedHost("drive.google.com") == false)
+
+        #expect(GeminiAppBrowserCookies.isAllowedPath("/"))
+        #expect(GeminiAppBrowserCookies.isAllowedPath("/u/0"))
+        #expect(GeminiAppBrowserCookies.isAllowedPath("/u/1/"))
+        #expect(GeminiAppBrowserCookies.isAllowedPath("/mail") == false)
+        #expect(GeminiAppBrowserCookies.isAllowedPath("/accounts") == false)
 
         let now = QuotaParsing.parseISODate("2026-12-16T18:00:00Z")!
         let denied = Data("""

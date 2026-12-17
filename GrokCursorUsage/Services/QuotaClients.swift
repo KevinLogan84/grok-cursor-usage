@@ -3805,7 +3805,12 @@ enum GeminiAppBrowserCookies {
         if host.hasPrefix(".") {
             host.removeFirst()
         }
-        return host == "gemini.google.com" || host == "google.com" || host.hasSuffix(".google.com")
+        return host == "gemini.google.com" || host == "google.com"
+    }
+
+    static func isAllowedPath(_ path: String) -> Bool {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty || trimmed == "/" || trimmed.hasPrefix("/u/")
     }
 
     static func safariCookieFiles(
@@ -3825,6 +3830,23 @@ enum GeminiAppBrowserCookies {
         }
     }
 
+    static func isSafariPermissionBlocked(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        let safariCookies = userHome.appendingPathComponent(
+            "Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies"
+        )
+        if FileManager.default.isReadableFile(atPath: safariCookies.path) {
+            return (try? Data(contentsOf: safariCookies)) == nil
+        }
+        let safariData = userHome.appendingPathComponent(
+            "Library/Containers/com.apple.Safari/Data",
+            isDirectory: true
+        )
+        return FileManager.default.fileExists(atPath: safariCookies.path)
+            || !FileManager.default.isReadableFile(atPath: safariData.path)
+    }
+
     static func safariCookieHeaders(
         userHome: URL = FileManager.default.homeDirectoryForCurrentUser,
         now: Date = .now
@@ -3832,12 +3854,27 @@ enum GeminiAppBrowserCookies {
         safariCookieFiles(userHome: userHome).compactMap { url -> String? in
             guard let data = try? Data(contentsOf: url) else { return nil }
             let cookies = SafariBinaryCookies.parse(data).filter {
-                isAllowedHost($0.domain) && GrokAppSession.isLive($0, now: now)
+                isAllowedHost($0.domain) && isAllowedPath($0.path) && GrokAppSession.isLive($0, now: now)
             }
-            guard cookies.contains(where: { authCookieNames.contains($0.name) }) else {
+            let deduped = deduplicatedSafariCookies(cookies)
+            guard deduped.contains(where: { authCookieNames.contains($0.name) }) else {
                 return nil
             }
-            return GrokAppSession.cookieHeader(from: cookies)
+            return GrokAppSession.cookieHeader(from: deduped)
+        }
+    }
+
+    private static func deduplicatedSafariCookies(_ cookies: [SafariCookie]) -> [SafariCookie] {
+        let ordered = cookies.sorted { lhs, rhs in
+            let leftGemini = lhs.domain.lowercased().contains("gemini.google.com")
+            let rightGemini = rhs.domain.lowercased().contains("gemini.google.com")
+            if leftGemini != rightGemini { return leftGemini }
+            if lhs.path.count != rhs.path.count { return lhs.path.count > rhs.path.count }
+            return lhs.name < rhs.name
+        }
+        var seen = Set<String>()
+        return ordered.filter { cookie in
+            !cookie.name.isEmpty && !cookie.value.isEmpty && seen.insert(cookie.name).inserted
         }
     }
 
@@ -3861,14 +3898,34 @@ enum GeminiAppBrowserCookies {
             return left.localizedStandardCompare(right) == .orderedAscending
         }
         return profiles.compactMap { dir in
-            let db = dir.appendingPathComponent("Cookies")
-            return FileManager.default.isReadableFile(atPath: db.path) ? db : nil
+            let candidates = [
+                dir.appendingPathComponent("Cookies"),
+                dir.appendingPathComponent("Network/Cookies"),
+            ]
+            return candidates.first { FileManager.default.isReadableFile(atPath: $0.path) }
+        }
+    }
+
+    static func isChromePermissionBlocked(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        let chromeRoot = userHome.appendingPathComponent("Library/Application Support/Google/Chrome", isDirectory: true)
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: chromeRoot.path, isDirectory: &isDir), isDir.boolValue else {
+            return false
+        }
+        do {
+            _ = try FileManager.default.contentsOfDirectory(atPath: chromeRoot.path)
+            return false
+        } catch {
+            return true
         }
     }
 
     struct ChromeCookieRow {
         var hostKey: String
         var name: String
+        var path: String
         var value: String
         var encryptedHex: String
     }
@@ -3886,7 +3943,7 @@ enum GeminiAppBrowserCookies {
         guard !databases.isEmpty else { return false }
         let cutoff = chromeMicros(from: now)
         for db in databases {
-            let sql = "SELECT 1 FROM cookies WHERE (host_key = 'gemini.google.com' OR host_key = '.google.com' OR host_key = 'google.com' OR host_key LIKE '%.google.com') AND name IN ('__Secure-1PSID', '__Secure-3PSID', 'SID', 'SAPISID') AND (expires_utc = 0 OR expires_utc > \(cutoff)) LIMIT 1;"
+            let sql = "SELECT 1 FROM cookies WHERE host_key IN ('gemini.google.com', '.gemini.google.com', 'google.com', '.google.com') AND (path = '' OR path = '/' OR path LIKE '/u/%') AND name IN ('__Secure-1PSID', '__Secure-3PSID', 'SID', 'SAPISID') AND (expires_utc = 0 OR expires_utc > \(cutoff)) LIMIT 1;"
             if let output = CursorStateStore.query(sql: sql, database: db),
                !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return true
@@ -3899,9 +3956,9 @@ enum GeminiAppBrowserCookies {
         userHome: URL = FileManager.default.homeDirectoryForCurrentUser,
         now: Date = .now,
         secrets: ChromeSafeStorageSecrets = .shared
-    ) async -> (headers: [String], keychainDenied: Bool) {
+    ) async -> (headers: [String], keychainDenied: Bool, dbCount: Int) {
         let databases = chromeCookieDatabases(userHome: userHome)
-        guard !databases.isEmpty else { return ([], false) }
+        guard !databases.isEmpty else { return ([], false, 0) }
 
         var profiles: [ChromeProfileCookies] = []
         var needsKeychain = false
@@ -3913,7 +3970,7 @@ enum GeminiAppBrowserCookies {
             }
             profiles.append(profile)
         }
-        guard !profiles.isEmpty else { return ([], false) }
+        guard !profiles.isEmpty else { return ([], false, databases.count) }
 
         var secretPassword: Data?
         var keychainDenied = false
@@ -3938,10 +3995,11 @@ enum GeminiAppBrowserCookies {
                 let leftGemini = lhs.hostKey.lowercased().contains("gemini.google.com")
                 let rightGemini = rhs.hostKey.lowercased().contains("gemini.google.com")
                 if leftGemini != rightGemini { return leftGemini }
+                if lhs.path.count != rhs.path.count { return lhs.path.count > rhs.path.count }
                 return lhs.name < rhs.name
             }
             for row in ordered {
-                guard isAllowedHost(row.hostKey), !row.name.isEmpty else { continue }
+                guard isAllowedHost(row.hostKey), isAllowedPath(row.path), !row.name.isEmpty else { continue }
                 let value: String?
                 if !row.value.isEmpty {
                     value = row.value
@@ -3966,12 +4024,12 @@ enum GeminiAppBrowserCookies {
             }
             return pairs.map { "\($0.0)=\($0.1)" }.joined(separator: "; ")
         }
-        return (headers, keychainDenied && headers.isEmpty)
+        return (headers, keychainDenied && headers.isEmpty, databases.count)
     }
 
     private static func readChromeProfile(at database: URL, now: Date) -> ChromeProfileCookies? {
         let cutoff = chromeMicros(from: now)
-        let rowsSQL = "SELECT host_key, name, value, hex(encrypted_value) AS encrypted_hex FROM cookies WHERE (host_key = 'gemini.google.com' OR host_key = '.google.com' OR host_key = 'google.com' OR host_key LIKE '%.google.com') AND (expires_utc = 0 OR expires_utc > \(cutoff));"
+        let rowsSQL = "SELECT host_key, name, path, value, hex(encrypted_value) AS encrypted_hex FROM cookies WHERE host_key IN ('gemini.google.com', '.gemini.google.com', 'google.com', '.google.com') AND (path = '' OR path = '/' OR path LIKE '/u/%') AND (expires_utc = 0 OR expires_utc > \(cutoff));"
         guard let rowsOutput = CursorStateStore.query(sql: rowsSQL, database: database, json: true),
               let rowsData = rowsOutput.data(using: .utf8),
               let jsonRows = try? JSONSerialization.jsonObject(with: rowsData) as? [[String: Any]]
@@ -3986,9 +4044,12 @@ enum GeminiAppBrowserCookies {
             guard let hostKey = entry["host_key"] as? String,
                   let name = entry["name"] as? String
             else { return nil }
+            let path = (entry["path"] as? String) ?? "/"
+            guard isAllowedPath(path) else { return nil }
             return ChromeCookieRow(
                 hostKey: hostKey,
                 name: name,
+                path: path,
                 value: (entry["value"] as? String) ?? "",
                 encryptedHex: (entry["encrypted_hex"] as? String) ?? ""
             )
@@ -4041,6 +4102,19 @@ enum GeminiAppQuotaClient {
 
     static let querySignature = "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg="
     static let variablesJSON = "{\"g1Request\":{\"entrypoints\":[\"GEMINI_USAGE_SETTINGS_UPGRADE_BANNER\"]},\"workspaceRequest\":{\"recommendationsForSurfaceRequests\":[]},\"includeUsageLimits\":true}"
+    static let permissionBlockedMessage = "Grant Full Disk Access for Safari, allow Chrome access, or paste a Cookie header in Services"
+
+    #if canImport(OSLog)
+    private static let log = Logger(subsystem: "com.grokcursorusage", category: "gemini-app")
+    #endif
+
+    private static let uriComponentAllowed = CharacterSet(
+        charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
+    )
+
+    private static func encodeURIComponent(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: uriComponentAllowed) ?? value
+    }
 
     private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         func urlSession(
@@ -4092,10 +4166,8 @@ enum GeminiAppQuotaClient {
         components.scheme = "https"
         components.host = "gemini.google.com"
         components.path = "\(prefix)/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery"
-        components.queryItems = [
-            URLQueryItem(name: "query_signature", value: querySignature),
-            URLQueryItem(name: "variables", value: variablesJSON),
-        ]
+        components.percentEncodedQuery =
+            "query_signature=\(encodeURIComponent(querySignature))&variables=\(encodeURIComponent(variablesJSON))"
         return components.url
     }
 
@@ -4111,35 +4183,61 @@ enum GeminiAppQuotaClient {
             accountIndex: GeminiAppSettings.accountIndex(defaults: defaults)
         )
 
-        let candidateSessions: [String]
+        struct CandidateSession {
+            var source: String
+            var header: String
+        }
+
+        let candidateSessions: [CandidateSession]
         let chromeKeychainDenied: Bool
+        let permissionsBlocked: Bool
         if let sessionsOverride {
-            candidateSessions = sessionsOverride
+            candidateSessions = sessionsOverride.map { CandidateSession(source: "override", header: $0) }
             chromeKeychainDenied = false
+            permissionsBlocked = false
         } else {
-            var collected: [String] = []
-            if let manual = GeminiAppSettings.loadManualCookieHeader(defaults: defaults) {
-                collected.append(manual)
+            var collected: [CandidateSession] = []
+            let manual = GeminiAppSettings.loadManualCookieHeader(defaults: defaults)
+            if let manual {
+                collected.append(CandidateSession(source: "manual", header: manual))
             }
-            collected.append(contentsOf: GeminiAppBrowserCookies.safariCookieHeaders(userHome: userHome, now: now))
+            let safariFiles = GeminiAppBrowserCookies.safariCookieFiles(userHome: userHome)
+            let safariHeaders = GeminiAppBrowserCookies.safariCookieHeaders(userHome: userHome, now: now)
+            for header in safariHeaders {
+                collected.append(CandidateSession(source: "safari", header: header))
+            }
             let chrome = await GeminiAppBrowserCookies.chromeCookieHeaders(
                 userHome: userHome,
                 now: now,
                 secrets: secrets
             )
-            collected.append(contentsOf: chrome.headers)
+            for header in chrome.headers {
+                collected.append(CandidateSession(source: "chrome", header: header))
+            }
             chromeKeychainDenied = chrome.keychainDenied
+            let safariBlocked = GeminiAppBrowserCookies.isSafariPermissionBlocked(userHome: userHome)
+            let chromeBlocked = GeminiAppBrowserCookies.isChromePermissionBlocked(userHome: userHome)
+            permissionsBlocked = collected.isEmpty && !chromeKeychainDenied && (safariBlocked || chromeBlocked)
             candidateSessions = collected
+
+            #if canImport(OSLog)
+            log.info(
+                "sources manual=\(manual != nil, privacy: .public) safariFiles=\(safariFiles.count, privacy: .public) safariHeaders=\(safariHeaders.count, privacy: .public) safariBlocked=\(safariBlocked, privacy: .public) chromeDBs=\(chrome.dbCount, privacy: .public) chromeHeaders=\(chrome.headers.count, privacy: .public) chromeBlocked=\(chromeBlocked, privacy: .public) chromeKeychainDenied=\(chrome.keychainDenied, privacy: .public)"
+            )
+            #endif
         }
 
         var attempted = false
         var fallbackFailure: GeminiAppUsageFetch?
 
-        for cookieHeader in candidateSessions {
+        for candidate in candidateSessions {
             attempted = true
             for prefix in prefixes {
                 guard let url = requestURL(prefix: prefix) else { continue }
-                guard let response = await sendWithTransientRetry(url: url, cookieHeader: cookieHeader, perform: perform) else {
+                guard let response = await sendWithTransientRetry(url: url, cookieHeader: candidate.header, perform: perform) else {
+                    #if canImport(OSLog)
+                    log.info("attempt source=\(candidate.source, privacy: .public) prefix=\(prefix, privacy: .public) status=nil")
+                    #endif
                     if fallbackFailure == nil {
                         fallbackFailure = .unavailable(GeminiAppUsageCopy.unreachable)
                     }
@@ -4148,6 +4246,10 @@ enum GeminiAppQuotaClient {
 
                 if [301, 302, 303, 307, 308].contains(response.statusCode) {
                     let location = response.locationHeader ?? ""
+                    let redirectHost = URL(string: location)?.host ?? "none"
+                    #if canImport(OSLog)
+                    log.info("attempt source=\(candidate.source, privacy: .public) prefix=\(prefix, privacy: .public) status=\(response.statusCode, privacy: .public) redirectHost=\(redirectHost, privacy: .public)")
+                    #endif
                     if isSorryVerificationRedirect(location) {
                         return .unavailable(GeminiAppUsageCopy.verificationRequired)
                     }
@@ -4161,12 +4263,21 @@ enum GeminiAppQuotaClient {
                 }
 
                 if response.statusCode == 401 || response.statusCode == 403 {
+                    #if canImport(OSLog)
+                    log.info("attempt source=\(candidate.source, privacy: .public) prefix=\(prefix, privacy: .public) status=\(response.statusCode, privacy: .public)")
+                    #endif
                     break
                 }
                 if response.statusCode == 429 {
+                    #if canImport(OSLog)
+                    log.info("attempt source=\(candidate.source, privacy: .public) prefix=\(prefix, privacy: .public) status=429")
+                    #endif
                     return .unavailable(GeminiAppUsageCopy.rateLimited)
                 }
                 if response.statusCode != 200 {
+                    #if canImport(OSLog)
+                    log.info("attempt source=\(candidate.source, privacy: .public) prefix=\(prefix, privacy: .public) status=\(response.statusCode, privacy: .public)")
+                    #endif
                     if fallbackFailure == nil {
                         fallbackFailure = .unavailable(GeminiAppUsageCopy.unreachable)
                     }
@@ -4175,10 +4286,25 @@ enum GeminiAppQuotaClient {
 
                 if let text = String(data: response.data, encoding: .utf8),
                    text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
+                    #if canImport(OSLog)
+                    log.info("attempt source=\(candidate.source, privacy: .public) prefix=\(prefix, privacy: .public) status=200 htmlBody=true")
+                    #endif
                     break
                 }
 
-                switch GeminiAppUsageParsing.parse(from: response.data, now: now) {
+                let outcome = GeminiAppUsageParsing.parse(from: response.data, now: now)
+                #if canImport(OSLog)
+                let outcomeLabel: String = switch outcome {
+                case .ready(let windows, let plan): "ready(windows=\(windows.count),plan=\(plan ?? "nil"))"
+                case .deniedAccount: "deniedAccount"
+                case .signedOut: "signedOut"
+                case .noWindows: "noWindows"
+                case .parseFailure: "parseFailure(bytes=\(response.data.count))"
+                }
+                log.info("attempt source=\(candidate.source, privacy: .public) prefix=\(prefix, privacy: .public) status=200 parse=\(outcomeLabel, privacy: .public)")
+                #endif
+
+                switch outcome {
                 case .ready(let windows, let plan):
                     return .payload(windows: windows, plan: plan)
                 case .deniedAccount:
@@ -4204,6 +4330,9 @@ enum GeminiAppQuotaClient {
         }
         if chromeKeychainDenied {
             return .unavailable(GeminiAppUsageCopy.keychainDenied)
+        }
+        if permissionsBlocked {
+            return .unavailable(permissionBlockedMessage)
         }
         return .unavailable(GeminiAppUsageCopy.signIn)
     }

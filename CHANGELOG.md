@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.1] - 2026-12-16
+
+### Fixed
+
+- Hardened **Gemini App** (`gemini.google.com/usage`) browser cookie filtering to strictly `gemini.google.com` and `google.com` hosts and `/`/`/u/` paths with name deduplication, checked Chrome `Network/Cookies` alongside `Cookies`, and percent-encoded `UsagePageQuery` URL parameters cleanly with `encodeURIComponent`.
+
 ## [2.3.0] - 2026-12-16
 
 ### Added
