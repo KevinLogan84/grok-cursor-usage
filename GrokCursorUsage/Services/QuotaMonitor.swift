@@ -12,6 +12,8 @@ struct QuotaRefreshSources: Sendable {
     var claudeUsage: @Sendable () async -> ClaudeUsageFetch
     var claudeTimedOut: @Sendable () async -> String
     var geminiUsage: @Sendable () async -> GeminiUsageFetch
+    var geminiAppUsage: @Sendable () async -> GeminiAppUsageFetch
+    var geminiAppTimedOut: @Sendable () async -> String
     var openaiUsage: @Sendable () async -> OpenAIUsageFetch
     var copilotUsage: @Sendable () async -> CopilotUsageFetch
 
@@ -29,6 +31,12 @@ struct QuotaRefreshSources: Sendable {
         geminiUsage: @escaping @Sendable () async -> GeminiUsageFetch = {
             .unavailable(GeminiUsageCopy.cliNotInstalled)
         },
+        geminiAppUsage: @escaping @Sendable () async -> GeminiAppUsageFetch = {
+            .unavailable(GeminiAppUsageCopy.signIn)
+        },
+        geminiAppTimedOut: @escaping @Sendable () async -> String = {
+            GeminiAppUsageCopy.unreachable
+        },
         openaiUsage: @escaping @Sendable () async -> OpenAIUsageFetch = {
             .unavailable(OpenAIUsageCopy.signIn)
         },
@@ -43,6 +51,8 @@ struct QuotaRefreshSources: Sendable {
         self.claudeUsage = claudeUsage
         self.claudeTimedOut = claudeTimedOut
         self.geminiUsage = geminiUsage
+        self.geminiAppUsage = geminiAppUsage
+        self.geminiAppTimedOut = geminiAppTimedOut
         self.openaiUsage = openaiUsage
         self.copilotUsage = copilotUsage
     }
@@ -55,6 +65,8 @@ struct QuotaRefreshSources: Sendable {
         claudeUsage: { await ClaudeQuotaClient.fetchUsage() },
         claudeTimedOut: { await ClaudeQuotaClient.timedOutMessage() },
         geminiUsage: { await GeminiQuotaClient.fetchUsage() },
+        geminiAppUsage: { await GeminiAppQuotaClient.fetchUsage() },
+        geminiAppTimedOut: { await GeminiAppQuotaClient.timedOutMessage() },
         openaiUsage: { await OpenAIQuotaClient.fetchUsage() },
         copilotUsage: { await CopilotQuotaClient.fetchUsage() }
     )
@@ -96,8 +108,12 @@ final class QuotaMonitor {
     private(set) var claudeWindows: [ClaudeWindowReading] = []
     private(set) var claudePlanTitle: String?
     var claudeCardTitle: String { claudePlanTitle ?? ClaudeUsageCopy.cardTitle }
-    /// Google Gemini (and Claude & GPT) windows from Antigravity.
+    /// Antigravity 5-hour and weekly windows (Gemini, Claude & GPT).
     private(set) var geminiWindows: [GeminiWindowReading] = []
+    /// Gemini App (gemini.google.com/usage) 5-hour and weekly windows.
+    private(set) var geminiAppWindows: [ServiceWindowReading] = []
+    private(set) var geminiAppPlanTitle: String?
+    var geminiAppCardTitle: String { geminiAppPlanTitle ?? GeminiAppUsageCopy.cardTitle }
     /// OpenAI / ChatGPT Codex windows.
     private(set) var openaiWindows: [ServiceWindowReading] = []
     private(set) var openaiPlanTitle: String?
@@ -151,6 +167,9 @@ final class QuotaMonitor {
         }
         if enabled.contains(.gemini) {
             geminiWindows = GeminiUsageParsing.loadingWindows()
+        }
+        if enabled.contains(.geminiApp) {
+            geminiAppWindows = GeminiAppUsageParsing.loadingWindows()
         }
         if enabled.contains(.openai) {
             openaiWindows = OpenAIUsageParsing.loadingWindows()
@@ -242,6 +261,12 @@ final class QuotaMonitor {
         } else if geminiWindows.isEmpty {
             geminiWindows = GeminiUsageParsing.loadingWindows()
         }
+        if !enabled.contains(.geminiApp) {
+            geminiAppWindows = []
+            geminiAppPlanTitle = nil
+        } else if geminiAppWindows.isEmpty {
+            geminiAppWindows = GeminiAppUsageParsing.loadingWindows()
+        }
         if !enabled.contains(.openai) {
             openaiWindows = []
             openaiPlanTitle = nil
@@ -270,6 +295,8 @@ final class QuotaMonitor {
             return claudeWindows.contains { $0.isCurrent(at: now) }
         case .gemini:
             return geminiWindows.contains { $0.isCurrent(at: now) }
+        case .geminiApp:
+            return geminiAppWindows.contains { $0.isCurrent(at: now) }
         case .openai:
             return openaiWindows.contains { $0.isCurrent(at: now) }
         case .copilot:
@@ -282,9 +309,10 @@ final class QuotaMonitor {
         windowResetRefresh = nil
         let claudeResets = claudeWindows.compactMap { $0.isCurrent(at: now) ? QuotaParsing.validResetDate($0.reset) : nil }
         let geminiResets = geminiWindows.compactMap { $0.isCurrent(at: now) ? QuotaParsing.validResetDate($0.reset) : nil }
+        let geminiAppResets = geminiAppWindows.compactMap { $0.isCurrent(at: now) ? QuotaParsing.validResetDate($0.reset) : nil }
         let openaiResets = openaiWindows.compactMap { $0.isCurrent(at: now) ? QuotaParsing.validResetDate($0.reset) : nil }
         let copilotResets = copilotWindows.compactMap { $0.isCurrent(at: now) ? QuotaParsing.validResetDate($0.reset) : nil }
-        let allResets = claudeResets + geminiResets + openaiResets + copilotResets
+        let allResets = claudeResets + geminiResets + geminiAppResets + openaiResets + copilotResets
         guard timer != nil, let next = allResets.min() else { return }
         let delay = max(0, next.timeIntervalSince(now)) + 5
         windowResetRefresh = Task { @MainActor [weak self] in
@@ -310,6 +338,9 @@ final class QuotaMonitor {
             if enabled.contains(.claude) {
                 await ClaudeQuotaClient.allowKeychainPrompt()
             }
+            if enabled.contains(.geminiApp) {
+                await GeminiAppQuotaClient.allowKeychainPrompt()
+            }
         }
 
         let sources = self.sources
@@ -318,6 +349,7 @@ final class QuotaMonitor {
         let fetchGrok = enabled.contains(.grok)
         let fetchClaude = enabled.contains(.claude)
         let fetchGemini = enabled.contains(.gemini)
+        let fetchGeminiApp = enabled.contains(.geminiApp)
         let fetchOpenAI = enabled.contains(.openai)
         let fetchCopilot = enabled.contains(.copilot)
 
@@ -326,6 +358,7 @@ final class QuotaMonitor {
         var grok: GrokBillingFetch?
         var claude: ClaudeUsageFetch?
         var gemini: GeminiUsageFetch?
+        var geminiApp: GeminiAppUsageFetch?
         var openai: OpenAIUsageFetch?
         var copilot: CopilotUsageFetch?
 
@@ -334,6 +367,7 @@ final class QuotaMonitor {
         var haveGrok = !fetchGrok
         var haveClaude = !fetchClaude
         var haveGemini = !fetchGemini
+        var haveGeminiApp = !fetchGeminiApp
         var haveOpenAI = !fetchOpenAI
         var haveCopilot = !fetchCopilot
         var grokSession = false
@@ -405,6 +439,18 @@ final class QuotaMonitor {
                     }.value
                 }
             }
+            if fetchGeminiApp {
+                group.addTask {
+                    await Task.detached {
+                        switch await QuotaFetchTimeout.race(timeout: timeout, work: sources.geminiAppUsage) {
+                        case .finished(let fetch):
+                            return QuotaFetch.geminiApp(fetch)
+                        case .timedOut:
+                            return QuotaFetch.geminiApp(.unavailable(await sources.geminiAppTimedOut()))
+                        }
+                    }.value
+                }
+            }
             if fetchOpenAI {
                 group.addTask {
                     await Task.detached {
@@ -447,6 +493,9 @@ final class QuotaMonitor {
                 case .gemini(let data):
                     gemini = data
                     haveGemini = true
+                case .geminiApp(let data):
+                    geminiApp = data
+                    haveGeminiApp = true
                 case .openai(let data):
                     openai = data
                     haveOpenAI = true
@@ -467,6 +516,8 @@ final class QuotaMonitor {
                     haveClaude: haveClaude,
                     gemini: gemini,
                     haveGemini: haveGemini,
+                    geminiApp: geminiApp,
+                    haveGeminiApp: haveGeminiApp,
                     openai: openai,
                     haveOpenAI: haveOpenAI,
                     copilot: copilot,
@@ -491,6 +542,8 @@ final class QuotaMonitor {
         haveClaude: Bool,
         gemini: GeminiUsageFetch?,
         haveGemini: Bool,
+        geminiApp: GeminiAppUsageFetch?,
+        haveGeminiApp: Bool,
         openai: OpenAIUsageFetch?,
         haveOpenAI: Bool,
         copilot: CopilotUsageFetch?,
@@ -666,6 +719,23 @@ final class QuotaMonitor {
             }
         }
 
+        if !enabled.contains(.geminiApp) {
+            geminiAppWindows = []
+            geminiAppPlanTitle = nil
+        } else if haveGeminiApp, let geminiApp {
+            switch geminiApp {
+            case .payload(let windows, let plan):
+                geminiAppWindows = windows
+                if let plan { geminiAppPlanTitle = plan }
+            case .unavailable(let message):
+                let keepPrevious = (message == GeminiAppUsageCopy.unreachable || message == GeminiAppUsageCopy.rateLimited)
+                    && geminiAppWindows.contains { $0.isCurrent(at: .now) }
+                if !keepPrevious {
+                    geminiAppWindows = GeminiAppUsageParsing.unavailableWindows(message)
+                }
+            }
+        }
+
         if !enabled.contains(.openai) {
             openaiWindows = []
             openaiPlanTitle = nil
@@ -702,7 +772,7 @@ final class QuotaMonitor {
             }
         }
 
-        if haveClaude || haveGemini || haveOpenAI || haveCopilot {
+        if haveClaude || haveGemini || haveGeminiApp || haveOpenAI || haveCopilot {
             scheduleWindowResetRefresh()
         }
 
@@ -864,6 +934,7 @@ private enum QuotaFetch: Sendable {
     case grok(GrokBillingFetch, hasSession: Bool)
     case claude(ClaudeUsageFetch)
     case gemini(GeminiUsageFetch)
+    case geminiApp(GeminiAppUsageFetch)
     case openai(OpenAIUsageFetch)
     case copilot(CopilotUsageFetch)
 }

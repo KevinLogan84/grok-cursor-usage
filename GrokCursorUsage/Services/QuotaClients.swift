@@ -1,5 +1,8 @@
 import Foundation
 import Observation
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -3567,6 +3570,705 @@ enum CopilotQuotaClient {
     }
 }
 
+// MARK: - Gemini App Client (gemini.google.com/usage)
+
+enum GeminiAppSettings {
+    static let accountIndexKey = "com.grokcursorusage.geminiApp.accountIndex"
+    static let hasManualCookieKey = "com.grokcursorusage.geminiApp.hasManualCookie"
+    static let keychainService = "com.grokcursorusage.geminiApp.cookie"
+    static let keychainAccount = "gemini.google.com"
+
+    static func accountIndex(defaults: UserDefaults = .standard) -> String {
+        let raw = defaults.string(forKey: accountIndexKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if raw.count == 1, let ch = raw.first, ch >= "0", ch <= "9" {
+            return raw
+        }
+        return ""
+    }
+
+    static func setAccountIndex(_ value: String, defaults: UserDefaults = .standard) {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count == 1, let ch = trimmed.first, ch >= "0", ch <= "9" {
+            defaults.set(trimmed, forKey: accountIndexKey)
+        } else {
+            defaults.removeObject(forKey: accountIndexKey)
+        }
+    }
+
+    static func accountPrefixes(accountIndex: String) -> [String] {
+        let trimmed = accountIndex.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.count == 1, let ch = trimmed.first, ch >= "0", ch <= "9" {
+            return ["/u/\(trimmed)"]
+        }
+        return ["", "/u/1", "/u/2", "/u/3"]
+    }
+
+    static func normalizedCookieHeader(_ raw: String) -> String? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("cookie:") {
+            trimmed = String(trimmed.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func hasManualCookie(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: hasManualCookieKey)
+    }
+
+    @discardableResult
+    static func saveManualCookieHeader(_ raw: String, defaults: UserDefaults = .standard) -> Bool {
+        guard let normalized = normalizedCookieHeader(raw) else {
+            clearManualCookieHeader(defaults: defaults)
+            return false
+        }
+        #if os(macOS)
+        let data = Data(normalized.utf8)
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+        ]
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+        ]
+        let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
+        let saved: Bool
+        if updateStatus == errSecSuccess {
+            saved = true
+        } else if updateStatus == errSecItemNotFound {
+            var addQuery = baseQuery
+            addQuery[kSecValueData as String] = data
+            saved = SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        } else {
+            saved = false
+        }
+        if saved {
+            defaults.set(true, forKey: hasManualCookieKey)
+        }
+        return saved
+        #else
+        return false
+        #endif
+    }
+
+    static func clearManualCookieHeader(defaults: UserDefaults = .standard) {
+        defaults.set(false, forKey: hasManualCookieKey)
+        #if os(macOS)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+        ]
+        SecItemDelete(query as CFDictionary)
+        #endif
+    }
+
+    static func loadManualCookieHeader(defaults: UserDefaults = .standard) -> String? {
+        guard hasManualCookie(defaults: defaults) else { return nil }
+        #if os(macOS)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess,
+              let data = item as? Data,
+              let raw = String(data: data, encoding: .utf8)
+        else { return nil }
+        return normalizedCookieHeader(raw)
+        #else
+        return nil
+        #endif
+    }
+}
+
+enum ChromeSafeStorage {
+    static let service = "Chrome Safe Storage"
+    static let account = "Chrome"
+
+    /// Decrypts a Chrome macOS cookie value.
+    /// Chromium DB `meta.version >= 24` prepends SHA256(host_key) (32 bytes) to the plaintext.
+    static func decryptCookieValue(
+        _ encrypted: Data,
+        hostKey: String,
+        dbVersion: Int,
+        password: Data
+    ) -> String? {
+        guard !encrypted.isEmpty,
+              let plain = CursorSafeStorage.decrypt(ciphertext: encrypted, password: password),
+              !plain.isEmpty
+        else { return nil }
+
+        let payload: Data
+        #if canImport(CryptoKit)
+        if dbVersion >= 24, plain.count >= 32 {
+            let expectedDigest = Data(SHA256.hash(data: Data(hostKey.utf8)))
+            if plain.prefix(32) == expectedDigest {
+                payload = Data(plain.dropFirst(32))
+            } else if String(data: plain, encoding: .utf8) != nil {
+                payload = plain
+            } else {
+                payload = Data(plain.dropFirst(32))
+            }
+        } else {
+            payload = plain
+        }
+        #else
+        payload = plain
+        #endif
+
+        guard let text = String(data: payload, encoding: .utf8) else { return nil }
+        let cleaned = text.trimmingCharacters(in: CharacterSet(charactersIn: "\0"))
+        return cleaned.isEmpty ? nil : cleaned
+    }
+
+    #if os(macOS)
+    static func copyPassword() -> CursorKeychainPasswordResult {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIAllow,
+            kSecUseOperationPrompt as String: GeminiAppUsageCopy.keychainDenied,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return CursorKeychainAccess.result(status: status, data: item as? Data)
+    }
+    #else
+    static func copyPassword() -> CursorKeychainPasswordResult {
+        .notFound
+    }
+    #endif
+}
+
+actor ChromeSafeStorageSecrets {
+    static let shared = ChromeSafeStorageSecrets()
+
+    private var password: Data?
+    private var promptsSuppressed = false
+    private var inFlight: Task<CursorKeychainPasswordResult, Never>?
+
+    var isPrompting: Bool { inFlight != nil }
+
+    func allowPromptAgain() {
+        promptsSuppressed = false
+    }
+
+    func password(
+        lookup: @escaping @Sendable () async -> CursorKeychainPasswordResult
+    ) async -> CursorKeychainPasswordResult {
+        if let password {
+            return .password(password)
+        }
+        if promptsSuppressed {
+            return .denied
+        }
+        if let inFlight {
+            return await inFlight.value
+        }
+        let task = Task { await lookup() }
+        inFlight = task
+        let result = lookupResult(await task.value)
+        inFlight = nil
+        switch result {
+        case .password(let data):
+            password = data
+        case .denied:
+            promptsSuppressed = true
+        case .notFound:
+            break
+        }
+        return result
+    }
+
+    private func lookupResult(_ result: CursorKeychainPasswordResult) -> CursorKeychainPasswordResult {
+        if case .password(let data) = result, data.isEmpty {
+            return .notFound
+        }
+        return result
+    }
+}
+
+enum GeminiAppBrowserCookies {
+    static let authCookieNames: Set<String> = ["__Secure-1PSID", "__Secure-3PSID", "SID", "SAPISID"]
+
+    static func isAllowedHost(_ domain: String) -> Bool {
+        var host = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix(".") {
+            host.removeFirst()
+        }
+        return host == "gemini.google.com" || host == "google.com" || host.hasSuffix(".google.com")
+    }
+
+    static func safariCookieFiles(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        var urls: [URL] = [
+            userHome.appendingPathComponent(
+                "Library/Containers/com.apple.Safari/Data/Library/Cookies/Cookies.binarycookies"
+            ),
+        ]
+        urls.append(contentsOf: GrokAppSession.cookieFiles(userHome: userHome))
+        var seen = Set<String>()
+        return urls.filter { url in
+            let standardized = url.standardizedFileURL.path
+            guard seen.insert(standardized).inserted else { return false }
+            return FileManager.default.isReadableFile(atPath: standardized)
+        }
+    }
+
+    static func safariCookieHeaders(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser,
+        now: Date = .now
+    ) -> [String] {
+        safariCookieFiles(userHome: userHome).compactMap { url -> String? in
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            let cookies = SafariBinaryCookies.parse(data).filter {
+                isAllowedHost($0.domain) && GrokAppSession.isLive($0, now: now)
+            }
+            guard cookies.contains(where: { authCookieNames.contains($0.name) }) else {
+                return nil
+            }
+            return GrokAppSession.cookieHeader(from: cookies)
+        }
+    }
+
+    static func chromeCookieDatabases(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        let chromeRoot = userHome.appendingPathComponent("Library/Application Support/Google/Chrome", isDirectory: true)
+        guard let children = try? FileManager.default.contentsOfDirectory(
+            at: chromeRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        let profiles = children.filter { child in
+            let name = child.lastPathComponent
+            return name == "Default" || name.hasPrefix("Profile ")
+        }.sorted { lhs, rhs in
+            let left = lhs.lastPathComponent
+            let right = rhs.lastPathComponent
+            if left == "Default" { return true }
+            if right == "Default" { return false }
+            return left.localizedStandardCompare(right) == .orderedAscending
+        }
+        return profiles.compactMap { dir in
+            let db = dir.appendingPathComponent("Cookies")
+            return FileManager.default.isReadableFile(atPath: db.path) ? db : nil
+        }
+    }
+
+    struct ChromeCookieRow {
+        var hostKey: String
+        var name: String
+        var value: String
+        var encryptedHex: String
+    }
+
+    struct ChromeProfileCookies {
+        var dbVersion: Int
+        var rows: [ChromeCookieRow]
+    }
+
+    static func hasLocalChromeSession(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser,
+        now: Date = .now
+    ) -> Bool {
+        let databases = chromeCookieDatabases(userHome: userHome)
+        guard !databases.isEmpty else { return false }
+        let cutoff = chromeMicros(from: now)
+        for db in databases {
+            let sql = "SELECT 1 FROM cookies WHERE (host_key = 'gemini.google.com' OR host_key = '.google.com' OR host_key = 'google.com' OR host_key LIKE '%.google.com') AND name IN ('__Secure-1PSID', '__Secure-3PSID', 'SID', 'SAPISID') AND (expires_utc = 0 OR expires_utc > \(cutoff)) LIMIT 1;"
+            if let output = CursorStateStore.query(sql: sql, database: db),
+               !output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func chromeCookieHeaders(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser,
+        now: Date = .now,
+        secrets: ChromeSafeStorageSecrets = .shared
+    ) async -> (headers: [String], keychainDenied: Bool) {
+        let databases = chromeCookieDatabases(userHome: userHome)
+        guard !databases.isEmpty else { return ([], false) }
+
+        var profiles: [ChromeProfileCookies] = []
+        var needsKeychain = false
+        for db in databases {
+            guard let profile = readChromeProfile(at: db, now: now) else { continue }
+            guard profile.rows.contains(where: { authCookieNames.contains($0.name) }) else { continue }
+            if profile.rows.contains(where: { $0.value.isEmpty && !$0.encryptedHex.isEmpty }) {
+                needsKeychain = true
+            }
+            profiles.append(profile)
+        }
+        guard !profiles.isEmpty else { return ([], false) }
+
+        var secretPassword: Data?
+        var keychainDenied = false
+        if needsKeychain {
+            let lookup = await secrets.password {
+                await MainActor.run { ChromeSafeStorage.copyPassword() }
+            }
+            switch lookup {
+            case .password(let data):
+                secretPassword = data
+            case .denied:
+                keychainDenied = true
+            case .notFound:
+                break
+            }
+        }
+
+        let headers = profiles.compactMap { profile -> String? in
+            var pairs: [(String, String)] = []
+            var seenNames = Set<String>()
+            let ordered = profile.rows.sorted { lhs, rhs in
+                let leftGemini = lhs.hostKey.lowercased().contains("gemini.google.com")
+                let rightGemini = rhs.hostKey.lowercased().contains("gemini.google.com")
+                if leftGemini != rightGemini { return leftGemini }
+                return lhs.name < rhs.name
+            }
+            for row in ordered {
+                guard isAllowedHost(row.hostKey), !row.name.isEmpty else { continue }
+                let value: String?
+                if !row.value.isEmpty {
+                    value = row.value
+                } else if let secretPassword,
+                          let encrypted = dataFromHex(row.encryptedHex) {
+                    value = ChromeSafeStorage.decryptCookieValue(
+                        encrypted,
+                        hostKey: row.hostKey,
+                        dbVersion: profile.dbVersion,
+                        password: secretPassword
+                    )
+                } else {
+                    value = nil
+                }
+                guard let value, !value.isEmpty else { continue }
+                if seenNames.insert(row.name).inserted {
+                    pairs.append((row.name, value))
+                }
+            }
+            guard pairs.contains(where: { authCookieNames.contains($0.0) }) else {
+                return nil
+            }
+            return pairs.map { "\($0.0)=\($0.1)" }.joined(separator: "; ")
+        }
+        return (headers, keychainDenied && headers.isEmpty)
+    }
+
+    private static func readChromeProfile(at database: URL, now: Date) -> ChromeProfileCookies? {
+        let cutoff = chromeMicros(from: now)
+        let rowsSQL = "SELECT host_key, name, value, hex(encrypted_value) AS encrypted_hex FROM cookies WHERE (host_key = 'gemini.google.com' OR host_key = '.google.com' OR host_key = 'google.com' OR host_key LIKE '%.google.com') AND (expires_utc = 0 OR expires_utc > \(cutoff));"
+        guard let rowsOutput = CursorStateStore.query(sql: rowsSQL, database: database, json: true),
+              let rowsData = rowsOutput.data(using: .utf8),
+              let jsonRows = try? JSONSerialization.jsonObject(with: rowsData) as? [[String: Any]]
+        else { return nil }
+
+        let versionSQL = "SELECT value FROM meta WHERE key = 'version' LIMIT 1;"
+        let versionText = CursorStateStore.query(sql: versionSQL, database: database)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let dbVersion = Int(versionText) ?? 24
+
+        let rows = jsonRows.compactMap { entry -> ChromeCookieRow? in
+            guard let hostKey = entry["host_key"] as? String,
+                  let name = entry["name"] as? String
+            else { return nil }
+            return ChromeCookieRow(
+                hostKey: hostKey,
+                name: name,
+                value: (entry["value"] as? String) ?? "",
+                encryptedHex: (entry["encrypted_hex"] as? String) ?? ""
+            )
+        }
+        return ChromeProfileCookies(dbVersion: dbVersion, rows: rows)
+    }
+
+    private static func chromeMicros(from date: Date) -> Int64 {
+        let chromeEpochOffset: TimeInterval = 11_644_473_600
+        return Int64((date.timeIntervalSince1970 + chromeEpochOffset) * 1_000_000)
+    }
+
+    private static func dataFromHex(_ hex: String) -> Data? {
+        let chars = Array(hex.utf8)
+        guard !chars.isEmpty, chars.count.isMultiple(of: 2) else { return nil }
+        var bytes = [UInt8]()
+        bytes.reserveCapacity(chars.count / 2)
+        var index = 0
+        while index < chars.count {
+            guard let hi = hexNibble(chars[index]),
+                  let lo = hexNibble(chars[index + 1])
+            else { return nil }
+            bytes.append((hi << 4) | lo)
+            index += 2
+        }
+        return Data(bytes)
+    }
+
+    private static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 48...57: return byte - 48
+        case 65...70: return byte - 55
+        case 97...102: return byte - 87
+        default: return nil
+        }
+    }
+}
+
+enum GeminiAppUsageFetch: Sendable, Equatable {
+    case payload(windows: [ServiceWindowReading], plan: String?)
+    case unavailable(String)
+}
+
+enum GeminiAppQuotaClient {
+    struct Response: Sendable, Equatable {
+        var statusCode: Int
+        var data: Data
+        var locationHeader: String?
+    }
+
+    static let querySignature = "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg="
+    static let variablesJSON = "{\"g1Request\":{\"entrypoints\":[\"GEMINI_USAGE_SETTINGS_UPGRADE_BANNER\"]},\"workspaceRequest\":{\"recommendationsForSurfaceRequests\":[]},\"includeUsageLimits\":true}"
+
+    private final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
+    }
+
+    private static let redirectDelegate = NoRedirectDelegate()
+
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.timeoutIntervalForRequest = 20
+        return URLSession(configuration: config, delegate: redirectDelegate, delegateQueue: nil)
+    }()
+
+    static func allowKeychainPrompt() async {
+        await ChromeSafeStorageSecrets.shared.allowPromptAgain()
+    }
+
+    static func timedOutMessage(secrets: ChromeSafeStorageSecrets = .shared) async -> String {
+        await secrets.isPrompting ? GeminiAppUsageCopy.keychainWaiting : GeminiAppUsageCopy.unreachable
+    }
+
+    static func hasLocalSession(
+        defaults: UserDefaults = .standard,
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser,
+        now: Date = .now
+    ) -> Bool {
+        if GeminiAppSettings.hasManualCookie(defaults: defaults) {
+            return true
+        }
+        if !GeminiAppBrowserCookies.safariCookieHeaders(userHome: userHome, now: now).isEmpty {
+            return true
+        }
+        return GeminiAppBrowserCookies.hasLocalChromeSession(userHome: userHome, now: now)
+    }
+
+    static func requestURL(prefix: String) -> URL? {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "gemini.google.com"
+        components.path = "\(prefix)/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery"
+        components.queryItems = [
+            URLQueryItem(name: "query_signature", value: querySignature),
+            URLQueryItem(name: "variables", value: variablesJSON),
+        ]
+        return components.url
+    }
+
+    static func fetchUsage(
+        defaults: UserDefaults = .standard,
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser,
+        now: Date = .now,
+        secrets: ChromeSafeStorageSecrets = .shared,
+        sessionsOverride: [String]? = nil,
+        perform: (@Sendable (URL, String) async -> Response?)? = nil
+    ) async -> GeminiAppUsageFetch {
+        let prefixes = GeminiAppSettings.accountPrefixes(
+            accountIndex: GeminiAppSettings.accountIndex(defaults: defaults)
+        )
+
+        let candidateSessions: [String]
+        let chromeKeychainDenied: Bool
+        if let sessionsOverride {
+            candidateSessions = sessionsOverride
+            chromeKeychainDenied = false
+        } else {
+            var collected: [String] = []
+            if let manual = GeminiAppSettings.loadManualCookieHeader(defaults: defaults) {
+                collected.append(manual)
+            }
+            collected.append(contentsOf: GeminiAppBrowserCookies.safariCookieHeaders(userHome: userHome, now: now))
+            let chrome = await GeminiAppBrowserCookies.chromeCookieHeaders(
+                userHome: userHome,
+                now: now,
+                secrets: secrets
+            )
+            collected.append(contentsOf: chrome.headers)
+            chromeKeychainDenied = chrome.keychainDenied
+            candidateSessions = collected
+        }
+
+        var attempted = false
+        var fallbackFailure: GeminiAppUsageFetch?
+
+        for cookieHeader in candidateSessions {
+            attempted = true
+            for prefix in prefixes {
+                guard let url = requestURL(prefix: prefix) else { continue }
+                guard let response = await sendWithTransientRetry(url: url, cookieHeader: cookieHeader, perform: perform) else {
+                    if fallbackFailure == nil {
+                        fallbackFailure = .unavailable(GeminiAppUsageCopy.unreachable)
+                    }
+                    break
+                }
+
+                if [301, 302, 303, 307, 308].contains(response.statusCode) {
+                    let location = response.locationHeader ?? ""
+                    if isSorryVerificationRedirect(location) {
+                        return .unavailable(GeminiAppUsageCopy.verificationRequired)
+                    }
+                    if isGoogleAccountsRedirect(location) {
+                        break
+                    }
+                    if fallbackFailure == nil {
+                        fallbackFailure = .unavailable(GeminiAppUsageCopy.unreachable)
+                    }
+                    break
+                }
+
+                if response.statusCode == 401 || response.statusCode == 403 {
+                    break
+                }
+                if response.statusCode == 429 {
+                    return .unavailable(GeminiAppUsageCopy.rateLimited)
+                }
+                if response.statusCode != 200 {
+                    if fallbackFailure == nil {
+                        fallbackFailure = .unavailable(GeminiAppUsageCopy.unreachable)
+                    }
+                    break
+                }
+
+                if let text = String(data: response.data, encoding: .utf8),
+                   text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
+                    break
+                }
+
+                switch GeminiAppUsageParsing.parse(from: response.data, now: now) {
+                case .ready(let windows, let plan):
+                    return .payload(windows: windows, plan: plan)
+                case .deniedAccount:
+                    continue
+                case .signedOut:
+                    break
+                case .noWindows:
+                    return .unavailable(GeminiAppUsageCopy.noWindows)
+                case .parseFailure:
+                    if fallbackFailure == nil {
+                        fallbackFailure = .unavailable(GeminiAppUsageCopy.unreadable)
+                    }
+                    break
+                }
+            }
+        }
+
+        if let fallbackFailure {
+            return fallbackFailure
+        }
+        if attempted {
+            return .unavailable(GeminiAppUsageCopy.expired)
+        }
+        if chromeKeychainDenied {
+            return .unavailable(GeminiAppUsageCopy.keychainDenied)
+        }
+        return .unavailable(GeminiAppUsageCopy.signIn)
+    }
+
+    private static func sendWithTransientRetry(
+        url: URL,
+        cookieHeader: String,
+        perform: (@Sendable (URL, String) async -> Response?)?
+    ) async -> Response? {
+        let first = await execute(url: url, cookieHeader: cookieHeader, perform: perform)
+        if let first, !(500..<600).contains(first.statusCode) {
+            return first
+        }
+        try? await Task.sleep(for: .seconds(1))
+        if Task.isCancelled { return first }
+        return await execute(url: url, cookieHeader: cookieHeader, perform: perform) ?? first
+    }
+
+    private static func execute(
+        url: URL,
+        cookieHeader: String,
+        perform: (@Sendable (URL, String) async -> Response?)?
+    ) async -> Response? {
+        if let perform {
+            return await perform(url, cookieHeader)
+        }
+        return await send(url: url, cookieHeader: cookieHeader)
+    }
+
+    private static func send(url: URL, cookieHeader: String) async -> Response? {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 20
+        request.httpShouldHandleCookies = false
+        request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        request.setValue("https://gemini.google.com/usage", forHTTPHeaderField: "Referer")
+        request.setValue(GrokWebBillingClient.browserUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("*/*", forHTTPHeaderField: "Accept")
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse
+        else { return nil }
+        return Response(
+            statusCode: http.statusCode,
+            data: data,
+            locationHeader: http.value(forHTTPHeaderField: "Location")
+        )
+    }
+
+    private static func isSorryVerificationRedirect(_ location: String) -> Bool {
+        guard let url = URL(string: location),
+              let host = url.host?.lowercased()
+        else { return false }
+        return (host == "google.com" || host == "www.google.com")
+            && url.path.lowercased().hasPrefix("/sorry")
+    }
+
+    private static func isGoogleAccountsRedirect(_ location: String) -> Bool {
+        guard let url = URL(string: location),
+              let host = url.host?.lowercased()
+        else { return false }
+        return host == "accounts.google.com"
+    }
+}
+
 // MARK: - Local Service Detection & Guided Connect Helpers
 
 enum ServiceConnectionState: Equatable, Sendable {
@@ -3591,6 +4293,9 @@ enum AIServiceDetection {
         }
         if GeminiQuotaClient.executableURL() != nil {
             found.insert(.gemini)
+        }
+        if GeminiAppQuotaClient.hasLocalSession() {
+            found.insert(.geminiApp)
         }
         if OpenAIQuotaClient.hasLocalSession() {
             found.insert(.openai)
@@ -3637,6 +4342,9 @@ enum AIServiceDetection {
         case .gemini:
             if GeminiQuotaClient.executableURL() != nil { return .connected }
             return installedAppURL(for: .gemini) != nil ? .needsSignIn : .notInstalled
+        case .geminiApp:
+            if GeminiAppQuotaClient.hasLocalSession() { return .connected }
+            return installedAppURL(for: .geminiApp) != nil ? .needsSignIn : .notInstalled
         case .openai:
             if OpenAIQuotaClient.hasLocalSession() { return .connected }
             return installedAppURL(for: .openai) != nil ? .needsSignIn : .notInstalled

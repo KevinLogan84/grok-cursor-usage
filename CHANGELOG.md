@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-16
+
+### Added
+
+- **Gemini App usage pool (`gemini.google.com/usage`)**: Tracks Gemini App's separate 5-hour and weekly compute quota pools alongside Antigravity, with automatic Safari / Safari Web App and Google Chrome (`Chrome Safe Storage` Keychain) cookie discovery, multi-account `/u/0`–`/u/9` selector, optional manual Cookie header (Keychain-backed), dynamic `Gemini AI Pro` / `Gemini AI Ultra` / `Gemini AI Plus` titles, menu bar badge (`GEM`), and iPhone iCloud snapshot support.
+
+### Changed
+
+- Renamed the Antigravity quota card from **Gemini** / **Google Gemini** to **Antigravity** (`AGY`) so the two separate Google usage pools are clearly distinguished.
+
 ## [2.2.2] - 2026-12-16
 
 ### Fixed

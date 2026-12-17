@@ -52,6 +52,8 @@ final class QuotaSnapshotPublisher {
             _ = quotas.claudeWindows
             _ = quotas.claudePlanTitle
             _ = quotas.geminiWindows
+            _ = quotas.geminiAppWindows
+            _ = quotas.geminiAppPlanTitle
             _ = quotas.openaiWindows
             _ = quotas.openaiPlanTitle
             _ = quotas.copilotWindows
@@ -86,6 +88,8 @@ final class QuotaSnapshotPublisher {
             claudeWindows: quotas.claudeWindows,
             claudePlanTitle: quotas.claudePlanTitle,
             geminiWindows: quotas.geminiWindows,
+            geminiAppWindows: quotas.geminiAppWindows,
+            geminiAppPlanTitle: quotas.geminiAppPlanTitle,
             openaiWindows: quotas.openaiWindows,
             openaiPlanTitle: quotas.openaiPlanTitle,
             copilotWindows: quotas.copilotWindows,

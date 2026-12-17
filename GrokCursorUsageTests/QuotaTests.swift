@@ -1,5 +1,11 @@
 import Foundation
 import Testing
+#if canImport(CommonCrypto)
+import CommonCrypto
+#endif
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -3476,7 +3482,7 @@ private func hungCommandScript() throws -> URL {
         let windows = GeminiUsageParsing.windows(from: json, now: now)
         let sections = GeminiUsageParsing.cardSections(from: windows)
         #expect(sections.count == 1)
-        #expect(sections[0].title == "Gemini")
+        #expect(sections[0].title == "Antigravity")
         #expect(sections[0].windows.count == 4)
         #expect(sections[0].windows[0].title == "Gemini · 5-hour")
         #expect(sections[0].windows[0].displayedPercent == 25)
@@ -3519,6 +3525,164 @@ private func hungCommandScript() throws -> URL {
         #expect(copilot.windows[0].displayedPercent == 28)
     }
 
+    @Test func geminiAppParsingHandlesDeferChunksXSSIAndDenials() {
+        let now = QuotaParsing.parseISODate("2026-12-16T18:00:00Z")!
+        let xssiPayload = Data("""
+        )]}'
+        [
+          {"data":{"viewer":{"userId":"u1"}}},
+          {
+            "data":{
+              "viewer":{
+                "if_can_see_usage_limits":{
+                  "rpcs":{
+                    "getUsageInfo":{
+                      "subscriptionTier":"TIER1",
+                      "pools":[
+                        {
+                          "poolType":"GXU_FIVE_HOURLY",
+                          "percentageUsed":0.246,
+                          "gxu":{"windowRefreshesAt":"2026-12-16T21:00:00Z"}
+                        },
+                        {
+                          "poolType":"GXU_WEEKLY",
+                          "percentageUsed":0.5,
+                          "gxu":{"windowRefreshesAt":"2026-12-20T18:00:00Z"}
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          }
+        ]
+        """.utf8)
+
+        let outcome = GeminiAppUsageParsing.parse(from: xssiPayload, now: now)
+        guard case .ready(let windows, let plan) = outcome else {
+            Issue.record("Expected ready outcome")
+            return
+        }
+        #expect(plan == "Gemini AI Pro")
+        #expect(windows.map(\.id) == ["gemini-app-5h", "gemini-app-weekly"])
+        #expect(windows[0].displayedPercent == 25)
+        #expect(windows[1].displayedPercent == 50)
+
+        let deniedPayload = Data("""
+        [
+          {
+            "data":{"viewer":{"if_can_see_usage_limits":null}},
+            "errors":[{"path":["viewer","if_can_see_usage_limits"],"extensions":{"status":{"code":7}}}]
+          }
+        ]
+        """.utf8)
+        #expect(GeminiAppUsageParsing.parse(from: deniedPayload, now: now) == .deniedAccount)
+        #expect(GeminiAppUsageParsing.parse(from: Data(#"[{"data":{"viewer":null}}]"#.utf8), now: now) == .signedOut)
+    }
+
+    @Test func geminiAppClientFallsBackAcrossAccountSlotsAndDetectsRedirects() async {
+        let suite = "com.grokcursorusage.tests.geminiApp.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let now = QuotaParsing.parseISODate("2026-12-16T18:00:00Z")!
+        let denied = Data("""
+        [{"data":{"viewer":{"if_can_see_usage_limits":null}},"errors":[{"path":["viewer","if_can_see_usage_limits"],"extensions":{"status":{"code":16}}}]}]
+        """.utf8)
+        let ready = Data("""
+        [{"data":{"viewer":{"if_can_see_usage_limits":{"rpcs":{"getUsageInfo":{"subscriptionTier":"TIER1","pools":[{"poolType":"GXU_FIVE_HOURLY","percentageUsed":0.12,"gxu":{"windowRefreshesAt":"2026-12-16T22:00:00Z"}}]}}}}}}]
+        """.utf8)
+
+        let paths = CallRecorder()
+        let fallbackResult = await GeminiAppQuotaClient.fetchUsage(
+            defaults: defaults,
+            now: now,
+            sessionsOverride: ["SID=abc"],
+            perform: { url, _ in
+                paths.record(url.path)
+                if url.path.hasPrefix("/u/1/") {
+                    return GeminiAppQuotaClient.Response(statusCode: 200, data: ready, locationHeader: nil)
+                }
+                return GeminiAppQuotaClient.Response(statusCode: 200, data: denied, locationHeader: nil)
+            }
+        )
+        #expect(paths.all() == [
+            "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery",
+            "/u/1/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery",
+        ])
+        guard case .payload(let windows, let plan) = fallbackResult else {
+            Issue.record("Expected /u/1 fallback payload")
+            return
+        }
+        #expect(plan == "Gemini AI Pro")
+        #expect(windows.first?.displayedPercent == 12)
+
+        let sorryResult = await GeminiAppQuotaClient.fetchUsage(
+            defaults: defaults,
+            now: now,
+            sessionsOverride: ["SID=abc"],
+            perform: { _, _ in
+                GeminiAppQuotaClient.Response(
+                    statusCode: 302,
+                    data: Data(),
+                    locationHeader: "https://www.google.com/sorry/index?continue=https://gemini.google.com/usage"
+                )
+            }
+        )
+        #expect(sorryResult == .unavailable(GeminiAppUsageCopy.verificationRequired))
+    }
+
+    @Test func chromeSafeStorageDecryptsLegacyAndV24Cookies() throws {
+        #if canImport(CommonCrypto) && canImport(CryptoKit)
+        let password = Data("chrome-test-password".utf8)
+        let key = CursorSafeStorage.deriveKey(password)
+        func aesEncrypt(_ plaintext: Data) throws -> Data {
+            let iv = [UInt8](repeating: 0x20, count: 16)
+            var out = [UInt8](repeating: 0, count: plaintext.count + kCCBlockSizeAES128)
+            var outLen = 0
+            let status = CCCrypt(
+                CCOperation(kCCEncrypt),
+                CCAlgorithm(kCCAlgorithmAES),
+                CCOptions(kCCOptionPKCS7Padding),
+                [UInt8](key),
+                key.count,
+                iv,
+                [UInt8](plaintext),
+                plaintext.count,
+                &out,
+                out.count,
+                &outLen
+            )
+            #expect(status == kCCSuccess)
+            var prefixed = Data("v10".utf8)
+            prefixed.append(contentsOf: out.prefix(outLen))
+            return prefixed
+        }
+
+        let cookieValue = "test-google-sid-cookie"
+        #expect(
+            ChromeSafeStorage.decryptCookieValue(
+                try aesEncrypt(Data(cookieValue.utf8)),
+                hostKey: ".google.com",
+                dbVersion: 23,
+                password: password
+            ) == cookieValue
+        )
+        var v24Plain = Data(SHA256.hash(data: Data(".google.com".utf8)))
+        v24Plain.append(Data(cookieValue.utf8))
+        #expect(
+            ChromeSafeStorage.decryptCookieValue(
+                try aesEncrypt(v24Plain),
+                hostKey: ".google.com",
+                dbVersion: 24,
+                password: password
+            ) == cookieValue
+        )
+        #endif
+    }
+
     @Test func snapshotRoundTripsEnabledServicesAndWindows() throws {
         let now = QuotaParsing.parseISODate("2026-11-05T12:00:00Z")!
         let snapshot = QuotaSnapshot(
@@ -3526,10 +3690,22 @@ private func hungCommandScript() throws -> URL {
             lastUpdated: now,
             bars: [],
             poolShares: [],
-            enabledServices: [.grok, .claude, .openai],
+            enabledServices: [.grok, .claude, .gemini, .geminiApp, .openai],
             claudeWindows: ClaudeUsageParsing.unavailableWindows(ClaudeUsageCopy.signIn),
             claudePlanTitle: "Claude Max",
             geminiWindows: [],
+            geminiAppWindows: [
+                ServiceWindowReading(
+                    id: "gemini-app-5h",
+                    title: "5-hour",
+                    usedPercent: 18,
+                    pace: .onPace,
+                    reset: now.addingTimeInterval(3600),
+                    periodStart: now.addingTimeInterval(-14400),
+                    unavailableMessage: nil
+                ),
+            ],
+            geminiAppPlanTitle: "Gemini AI Pro",
             openaiWindows: OpenAIUsageParsing.unavailableWindows(OpenAIUsageCopy.signIn),
             openaiPlanTitle: "ChatGPT Pro",
             copilotWindows: [],
@@ -3538,6 +3714,9 @@ private func hungCommandScript() throws -> URL {
         let encoded = try QuotaSnapshotCodec.encode(snapshot)
         let decoded = try QuotaSnapshotCodec.decode(encoded)
         #expect(decoded == snapshot)
+        #expect(AIService.gemini.displayName == "Antigravity")
+        #expect(AIService.geminiApp.displayName == "Gemini App")
+        #expect(decoded.geminiAppCardTitle == "Gemini AI Pro")
     }
 
     @Test func dynamicCardTitlesFollowProviderTierOrFallbackToServiceName() {
@@ -3570,7 +3749,8 @@ private func hungCommandScript() throws -> URL {
             ) == "Grok"
         )
         #expect(ClaudeUsageCopy.cardTitle == "Claude")
-        #expect(GeminiUsageCopy.cardTitle == "Gemini")
+        #expect(GeminiUsageCopy.cardTitle == "Antigravity")
+        #expect(GeminiAppUsageCopy.cardTitle == "Gemini App")
         #expect(OpenAIUsageCopy.cardTitle == "OpenAI")
     }
 

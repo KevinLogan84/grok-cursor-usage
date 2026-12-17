@@ -83,6 +83,14 @@ struct PhoneScreen: View {
                                 )
                             }
                         }
+                        if showsService(.geminiApp, in: snapshot), !snapshot.geminiAppWindows.isEmpty {
+                            PlanUsagePhoneCard(
+                                title: snapshot.geminiAppCardTitle,
+                                windows: snapshot.geminiAppWindows,
+                                now: now,
+                                timeZone: timeZone
+                            )
+                        }
                         if showsService(.openai, in: snapshot), !snapshot.openaiWindows.isEmpty {
                             PlanUsagePhoneCard(
                                 title: snapshot.openaiCardTitle,
@@ -270,6 +278,7 @@ struct PhoneScreen: View {
         if showsGrokOrCursor(snapshot) && !snapshot.bars.isEmpty { return true }
         if showsService(.claude, in: snapshot) && !snapshot.claudeWindows.isEmpty { return true }
         if showsService(.gemini, in: snapshot) && !snapshot.geminiWindows.isEmpty { return true }
+        if showsService(.geminiApp, in: snapshot) && !snapshot.geminiAppWindows.isEmpty { return true }
         if showsService(.openai, in: snapshot) && !snapshot.openaiWindows.isEmpty { return true }
         if showsService(.copilot, in: snapshot) && !snapshot.copilotWindows.isEmpty { return true }
         return false

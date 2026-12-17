@@ -45,6 +45,10 @@ enum QuotaMenuBarSummary {
            let peak = quotas.geminiWindows.filter({ $0.isCurrent(at: now) }).max(by: { $0.displayedPercent < $1.displayedPercent }) {
             candidates.append((AIService.gemini.shortBadge, Double(peak.displayedPercent), peak.fillFraction))
         }
+        if quotas.enabledServices.contains(.geminiApp),
+           let peak = quotas.geminiAppWindows.filter({ $0.isCurrent(at: now) }).max(by: { $0.displayedPercent < $1.displayedPercent }) {
+            candidates.append((AIService.geminiApp.shortBadge, Double(peak.displayedPercent), peak.fillFraction))
+        }
         if quotas.enabledServices.contains(.openai),
            let peak = quotas.openaiWindows.filter({ $0.isCurrent(at: now) }).max(by: { $0.displayedPercent < $1.displayedPercent }) {
             candidates.append((AIService.openai.shortBadge, Double(peak.displayedPercent), peak.fillFraction))
@@ -78,6 +82,12 @@ enum QuotaMenuBarSummary {
                     let pace = w.pace(at: now).map { " · \($0.text)" } ?? ""
                     lines.append("\(section.title) (\(w.title)) \(w.usedText)\(pace)")
                 }
+            }
+        }
+        if quotas.enabledServices.contains(.geminiApp) {
+            for w in quotas.geminiAppWindows where w.isCurrent(at: now) {
+                let pace = w.pace(at: now).map { " · \($0.text)" } ?? ""
+                lines.append("\(quotas.geminiAppCardTitle) (\(w.title)) \(w.usedText)\(pace)")
             }
         }
         if quotas.enabledServices.contains(.openai) {
@@ -153,6 +163,8 @@ final class StatusBarController {
             _ = model.quotas.bars
             _ = model.quotas.claudeWindows
             _ = model.quotas.geminiWindows
+            _ = model.quotas.geminiAppWindows
+            _ = model.quotas.geminiAppPlanTitle
             _ = model.quotas.openaiWindows
             _ = model.quotas.copilotWindows
             _ = model.quotas.menuBarKind

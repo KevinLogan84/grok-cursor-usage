@@ -42,6 +42,9 @@ struct UsageMenuView: View {
     @State private var tab: MenuTab = .usage
     @State private var expandedService: AIService?
     @State private var copiedService: AIService?
+    @State private var geminiAppAccountIndex: String = GeminiAppSettings.accountIndex()
+    @State private var geminiAppCookieDraft = ""
+    @State private var hasManualGeminiAppCookie: Bool = GeminiAppSettings.hasManualCookie()
     private let timeZoneOptions = TimeZonePreference.allOptions()
 
     private var scale: Double { appearance.interfaceScale }
@@ -165,7 +168,7 @@ struct UsageMenuView: View {
                             windows: GeminiUsageParsing.loadingWindows(),
                             scale: scale,
                             timeZone: timeZone,
-                            connectLabel: "Connect Google Gemini",
+                            connectLabel: "Connect Antigravity",
                             onConnect: { openConnectGuide(for: .gemini) }
                         )
                     } else {
@@ -175,11 +178,22 @@ struct UsageMenuView: View {
                                 windows: section.windows,
                                 scale: scale,
                                 timeZone: timeZone,
-                                connectLabel: section.id == "google-gemini" ? "Connect Google Gemini" : nil,
+                                connectLabel: section.id == "google-gemini" ? "Connect Antigravity" : nil,
                                 onConnect: { openConnectGuide(for: .gemini) }
                             )
                         }
                     }
+                }
+
+                if services.isEnabled(.geminiApp) {
+                    PlanUsageCard(
+                        title: quotas.geminiAppCardTitle,
+                        windows: quotas.geminiAppWindows,
+                        scale: scale,
+                        timeZone: timeZone,
+                        connectLabel: "Connect Gemini App",
+                        onConnect: { openConnectGuide(for: .geminiApp) }
+                    )
                 }
 
                 if services.isEnabled(.openai) {
@@ -355,7 +369,18 @@ struct UsageMenuView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: points(6)) {
-                if appInstalled {
+                if service == .geminiApp {
+                    Button(service.installButtonTitle) {
+                        ServiceConnectHelper.openInstallPage(for: service)
+                    }
+                    .glassProminentButton(compact: true)
+                    if appInstalled {
+                        Button("Open App") {
+                            ServiceConnectHelper.openApp(for: service)
+                        }
+                        .glassPlainButton(compact: true)
+                    }
+                } else if appInstalled {
                     Button("Open App") {
                         ServiceConnectHelper.openApp(for: service)
                     }
@@ -387,9 +412,72 @@ struct UsageMenuView: View {
                 }
             }
 
+            if service == .geminiApp {
+                VStack(alignment: .leading, spacing: points(6)) {
+                    HStack(spacing: points(6)) {
+                        Text("Account")
+                            .font(MenuMetrics.font(11.5, scale: scale, weight: .semibold))
+                            .foregroundStyle(LiquidGlass.textSecondary)
+                        Picker("Account", selection: $geminiAppAccountIndex) {
+                            Text("Automatic").tag("")
+                            ForEach(0..<10, id: \.self) { index in
+                                Text("/u/\(index)").tag("\(index)")
+                            }
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .controlSize(.mini)
+                        .onChange(of: geminiAppAccountIndex) { _, newValue in
+                            GeminiAppSettings.setAccountIndex(newValue)
+                            if services.isEnabled(.geminiApp) {
+                                Task { await quotas.refresh(userInitiated: true) }
+                            }
+                        }
+                    }
+
+                    HStack(spacing: points(6)) {
+                        SecureField("Paste Cookie header (optional)", text: $geminiAppCookieDraft)
+                            .textFieldStyle(.plain)
+                            .font(MenuMetrics.font(12, scale: scale))
+                            .padding(.horizontal, points(8))
+                            .padding(.vertical, points(5))
+                            .background {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(.quaternary)
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .strokeBorder(.tertiary, lineWidth: 0.8)
+                                    }
+                            }
+                            .onSubmit { saveGeminiAppCookie() }
+
+                        Button("Save") {
+                            saveGeminiAppCookie()
+                        }
+                        .font(MenuMetrics.font(12, scale: scale, weight: .semibold))
+                        .foregroundStyle(LiquidGlass.accent)
+                        .buttonStyle(.borderless)
+                        .disabled(geminiAppCookieDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                        if hasManualGeminiAppCookie {
+                            Button("Clear") {
+                                GeminiAppSettings.clearManualCookieHeader()
+                                hasManualGeminiAppCookie = false
+                                if services.isEnabled(.geminiApp) {
+                                    Task { await quotas.refresh(userInitiated: true) }
+                                }
+                            }
+                            .font(MenuMetrics.font(12, scale: scale))
+                            .foregroundStyle(LiquidGlass.textSecondary)
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+            }
+
             HStack(spacing: points(10)) {
-                if service == .grok {
-                    Button("Full Disk Access (Grok.app)") {
+                if service == .grok || service == .geminiApp {
+                    Button(service == .grok ? "Full Disk Access (Grok.app)" : "Full Disk Access (Safari)") {
                         Self.openFullDiskAccessSettings()
                     }
                     .font(MenuMetrics.font(12, scale: scale))
@@ -408,6 +496,20 @@ struct UsageMenuView: View {
                 .font(MenuMetrics.font(12, scale: scale, weight: .semibold))
                 .buttonStyle(.borderless)
                 .foregroundStyle(LiquidGlass.accent)
+            }
+        }
+    }
+
+    private func saveGeminiAppCookie() {
+        let saved = GeminiAppSettings.saveManualCookieHeader(geminiAppCookieDraft)
+        hasManualGeminiAppCookie = GeminiAppSettings.hasManualCookie()
+        if saved {
+            geminiAppCookieDraft = ""
+            if !services.isEnabled(.geminiApp) {
+                services.setEnabled(.geminiApp, true)
+                quotas.handleServiceSelectionChanged()
+            } else {
+                Task { await quotas.refresh(userInitiated: true) }
             }
         }
     }

@@ -12,8 +12,11 @@ struct QuotaSnapshot: Codable, Equatable, Sendable {
     /// Claude 5-hour and weekly windows.
     var claudeWindows: [ClaudeWindowReading]
     var claudePlanTitle: String?
-    /// Google Gemini (and Claude & GPT) windows from Antigravity.
+    /// Antigravity windows (Gemini, Claude & GPT).
     var geminiWindows: [GeminiWindowReading]
+    /// Gemini App (gemini.google.com/usage) windows.
+    var geminiAppWindows: [ServiceWindowReading]
+    var geminiAppPlanTitle: String?
     /// OpenAI / ChatGPT Codex windows.
     var openaiWindows: [ServiceWindowReading]
     var openaiPlanTitle: String?
@@ -24,6 +27,7 @@ struct QuotaSnapshot: Codable, Equatable, Sendable {
     var timeZoneIdentifier: String?
 
     var claudeCardTitle: String { claudePlanTitle ?? ClaudeUsageCopy.cardTitle }
+    var geminiAppCardTitle: String { geminiAppPlanTitle ?? GeminiAppUsageCopy.cardTitle }
     var openaiCardTitle: String { openaiPlanTitle ?? OpenAIUsageCopy.cardTitle }
     var copilotCardTitle: String { copilotPlanTitle ?? CopilotUsageCopy.cardTitle }
 
@@ -36,6 +40,8 @@ struct QuotaSnapshot: Codable, Equatable, Sendable {
         claudeWindows: [ClaudeWindowReading] = [],
         claudePlanTitle: String? = nil,
         geminiWindows: [GeminiWindowReading] = [],
+        geminiAppWindows: [ServiceWindowReading] = [],
+        geminiAppPlanTitle: String? = nil,
         openaiWindows: [ServiceWindowReading] = [],
         openaiPlanTitle: String? = nil,
         copilotWindows: [ServiceWindowReading] = [],
@@ -50,6 +56,8 @@ struct QuotaSnapshot: Codable, Equatable, Sendable {
         self.claudeWindows = claudeWindows
         self.claudePlanTitle = claudePlanTitle
         self.geminiWindows = geminiWindows
+        self.geminiAppWindows = geminiAppWindows
+        self.geminiAppPlanTitle = geminiAppPlanTitle
         self.openaiWindows = openaiWindows
         self.openaiPlanTitle = openaiPlanTitle
         self.copilotWindows = copilotWindows
@@ -72,6 +80,7 @@ struct QuotaSnapshot: Codable, Equatable, Sendable {
         case enabledServices
         case claudeWindows, claudePlanTitle
         case geminiWindows
+        case geminiAppWindows, geminiAppPlanTitle
         case openaiWindows, openaiPlanTitle
         case copilotWindows, copilotPlanTitle
         case timeZoneIdentifier
@@ -87,6 +96,8 @@ struct QuotaSnapshot: Codable, Equatable, Sendable {
         claudeWindows = try container.decodeIfPresent([ClaudeWindowReading].self, forKey: .claudeWindows) ?? []
         claudePlanTitle = try container.decodeIfPresent(String.self, forKey: .claudePlanTitle)
         geminiWindows = try container.decodeIfPresent([GeminiWindowReading].self, forKey: .geminiWindows) ?? []
+        geminiAppWindows = try container.decodeIfPresent([ServiceWindowReading].self, forKey: .geminiAppWindows) ?? []
+        geminiAppPlanTitle = try container.decodeIfPresent(String.self, forKey: .geminiAppPlanTitle)
         openaiWindows = try container.decodeIfPresent([ServiceWindowReading].self, forKey: .openaiWindows) ?? []
         openaiPlanTitle = try container.decodeIfPresent(String.self, forKey: .openaiPlanTitle)
         copilotWindows = try container.decodeIfPresent([ServiceWindowReading].self, forKey: .copilotWindows) ?? []
@@ -112,6 +123,10 @@ struct QuotaSnapshot: Codable, Equatable, Sendable {
         if !geminiWindows.isEmpty {
             try container.encode(geminiWindows, forKey: .geminiWindows)
         }
+        if !geminiAppWindows.isEmpty {
+            try container.encode(geminiAppWindows, forKey: .geminiAppWindows)
+        }
+        try container.encodeIfPresent(geminiAppPlanTitle, forKey: .geminiAppPlanTitle)
         if !openaiWindows.isEmpty {
             try container.encode(openaiWindows, forKey: .openaiWindows)
         }
@@ -273,6 +288,10 @@ enum QuotaSnapshotPublishPolicy {
         outgoing.geminiWindows = mergeWindows(
             previous: previous?.geminiWindows ?? [],
             next: next.geminiWindows
+        )
+        outgoing.geminiAppWindows = mergeWindows(
+            previous: previous?.geminiAppWindows ?? [],
+            next: next.geminiAppWindows
         )
         outgoing.openaiWindows = mergeWindows(
             previous: previous?.openaiWindows ?? [],

@@ -1317,6 +1317,7 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
     case cursor
     case claude
     case gemini
+    case geminiApp
     case openai
     case copilot
 
@@ -1327,7 +1328,8 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
         case .grok: "Grok"
         case .cursor: "Grok Build"
         case .claude: "Claude"
-        case .gemini: "Google Gemini"
+        case .gemini: "Antigravity"
+        case .geminiApp: "Gemini App"
         case .openai: "ChatGPT / Codex"
         case .copilot: "GitHub Copilot"
         }
@@ -1339,7 +1341,8 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
         case .grok: "GRK"
         case .cursor: "BLD"
         case .claude: "CLD"
-        case .gemini: "GEM"
+        case .gemini: "AGY"
+        case .geminiApp: "GEM"
         case .openai: "GPT"
         case .copilot: "COP"
         }
@@ -1351,6 +1354,7 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
         case .cursor: "chevron.left.forwardslash.chevron.right"
         case .claude: "bubble.left.and.text.bubble.right"
         case .gemini: "diamond"
+        case .geminiApp: "sparkle"
         case .openai: "cpu"
         case .copilot: "hammer"
         }
@@ -1361,7 +1365,8 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
         case .grok: "Weekly quota via grok CLI or Grok.app"
         case .cursor: "Auto, API, and Grok Bot via Grok Build (formerly Cursor)"
         case .claude: "5-hour and weekly limits via Claude.app or Claude Code"
-        case .gemini: "5-hour and weekly limits via Antigravity CLI (also Claude & GPT)"
+        case .gemini: "5-hour and weekly limits via Antigravity CLI (Gemini, Claude & GPT)"
+        case .geminiApp: "5-hour and weekly limits via gemini.google.com"
         case .openai: "5-hour and weekly limits via Codex CLI"
         case .copilot: "Monthly premium requests via GitHub CLI"
         }
@@ -1376,7 +1381,9 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
         case .claude:
             "Sign in to Claude.app (and allow the one-time “Claude Safe Storage” Keychain prompt), or sign in with Claude Code CLI (`claude`)."
         case .gemini:
-            "Install Antigravity (`agy`) and sign in to your Google account. Shows Google Gemini and Claude & GPT limits when available."
+            "Install Antigravity (`agy`) and sign in to your Google account. Shows Gemini and Claude & GPT limits when available."
+        case .geminiApp:
+            "Sign in at gemini.google.com/usage in Safari (with Full Disk Access) or Google Chrome (allow “Chrome Safe Storage”), or paste a Cookie header below."
         case .openai:
             "Install the OpenAI Codex CLI and run `codex login` in Terminal. Reads `~/.codex/auth.json` locally."
         case .copilot:
@@ -1391,6 +1398,7 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
         case .cursor: nil
         case .claude: "claude"
         case .gemini: "agy"
+        case .geminiApp: nil
         case .openai: "codex login"
         case .copilot: "gh auth login"
         }
@@ -1406,7 +1414,9 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
         case .claude:
             ["/Applications/Claude.app"]
         case .gemini:
-            ["/Applications/Antigravity.app", "/Applications/Gemini.app"]
+            ["/Applications/Antigravity.app"]
+        case .geminiApp:
+            ["/Applications/Gemini.app"]
         case .openai:
             ["/Applications/ChatGPT.app"]
         case .copilot:
@@ -1424,6 +1434,8 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
             URL(string: "https://claude.ai/download")!
         case .gemini:
             URL(string: "https://antigravity.google")!
+        case .geminiApp:
+            URL(string: "https://gemini.google.com/usage")!
         case .openai:
             URL(string: "https://github.com/openai/codex")!
         case .copilot:
@@ -1437,6 +1449,7 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
         case .cursor: "Download Grok Build"
         case .claude: "Download Claude"
         case .gemini: "Get Antigravity"
+        case .geminiApp: "Open Gemini Usage"
         case .openai: "Get Codex CLI"
         case .copilot: "Get GitHub CLI"
         }
@@ -1780,7 +1793,7 @@ struct GeminiWindowReading: Codable, Equatable, Sendable, Identifiable, PlanWind
 }
 
 enum GeminiUsageCopy {
-    static let cardTitle = "Gemini"
+    static let cardTitle = "Antigravity"
     static let claudeGPTCardTitle = "Claude & GPT"
     static let fiveHourTitle = "5-hour"
     static let weeklyTitle = "Weekly"
@@ -1790,15 +1803,15 @@ enum GeminiUsageCopy {
     static let claudeGPTWeeklyTitle = "Claude & GPT · Weekly"
     static let resetsAfterFirstUse = "Resets after first use"
     static let windowReset = "Window reset. New usage shows after the next refresh."
-    static let fiveHourMissing = "No 5-hour window from Google Gemini"
-    static let weeklyMissing = "No weekly window from Google Gemini"
+    static let fiveHourMissing = "No 5-hour window from Antigravity"
+    static let weeklyMissing = "No weekly window from Antigravity"
     static let claudeGPTFiveHourMissing = "No 5-hour window for Claude & GPT"
     static let claudeGPTWeeklyMissing = "No weekly window for Claude & GPT"
-    static let cliNotInstalled = "Install Antigravity CLI (agy) to read Google Gemini usage"
+    static let cliNotInstalled = "Install Antigravity CLI (agy) to read Antigravity usage"
     static let signIn = "Open Antigravity or run agy to sign in"
     static let apiKeyMode = "Account quota isn't available when using GEMINI_API_KEY"
-    static let unreachable = "Couldn't reach Google Gemini usage"
-    static let unreadable = "Google Gemini usage didn't include a window"
+    static let unreachable = "Couldn't reach Antigravity usage"
+    static let unreadable = "Antigravity usage didn't include a window"
 }
 
 struct PlanCardSection: Equatable, Identifiable, Sendable {
@@ -2410,5 +2423,234 @@ enum CopilotUsageParsing {
             return QuotaParsing.validResetDate(formatter.date(from: text))
         }
         return nil
+    }
+}
+
+enum GeminiAppUsageCopy {
+    static let cardTitle = "Gemini App"
+    static let fiveHourTitle = "5-hour"
+    static let weeklyTitle = "Weekly"
+    static let signIn = "Sign in at gemini.google.com/usage in Safari or Chrome, or paste a Cookie header"
+    static let expired = "Gemini App sign-in expired — refresh gemini.google.com/usage in your browser or paste a Cookie header"
+    static let verificationRequired = "Google requires browser verification — open gemini.google.com/usage in your browser, then refresh"
+    static let rateLimited = "Gemini App usage is rate limited — try again shortly"
+    static let noWindows = "This Google account reports no Gemini App usage windows"
+    static let fiveHourMissing = "No 5-hour window from Gemini App"
+    static let weeklyMissing = "No weekly window from Gemini App"
+    static let keychainDenied = "Allow “Chrome Safe Storage” Keychain access in Services or Settings, then click Refresh"
+    static let keychainWaiting = "Waiting for Chrome Safe Storage Keychain confirmation"
+    static let unreachable = "Couldn't reach Gemini App usage"
+    static let unreadable = "Gemini App usage response couldn't be read"
+
+    static func planTitle(from raw: String?) -> String? {
+        guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(), !value.isEmpty else {
+            return nil
+        }
+        if value.contains("TIER2") || value.contains("ULTRA") { return "Gemini AI Ultra" }
+        if value.contains("TIER1") || value.contains("PRO") { return "Gemini AI Pro" }
+        if value.contains("PLUS") { return "Gemini AI Plus" }
+        return nil
+    }
+}
+
+enum GeminiAppParseOutcome: Equatable, Sendable {
+    case ready(windows: [ServiceWindowReading], planTitle: String?)
+    case deniedAccount
+    case signedOut
+    case noWindows
+    case parseFailure
+}
+
+enum GeminiAppUsageParsing {
+    static let fiveHourDuration: TimeInterval = 5 * 60 * 60
+    static let weeklyDuration: TimeInterval = 7 * 24 * 60 * 60
+
+    static func loadingWindows() -> [ServiceWindowReading] {
+        [
+            placeholder(id: "gemini-app-5h", title: GeminiAppUsageCopy.fiveHourTitle, message: QuotaBar.loadingMessage),
+            placeholder(id: "gemini-app-weekly", title: GeminiAppUsageCopy.weeklyTitle, message: QuotaBar.loadingMessage),
+        ]
+    }
+
+    static func unavailableWindows(_ message: String) -> [ServiceWindowReading] {
+        [
+            placeholder(id: "gemini-app-5h", title: GeminiAppUsageCopy.fiveHourTitle, message: message),
+            placeholder(id: "gemini-app-weekly", title: GeminiAppUsageCopy.weeklyTitle, message: message),
+        ]
+    }
+
+    static func parse(from data: Data, now: Date = .now) -> GeminiAppParseOutcome {
+        guard let cleaned = strippingXSSIPrefix(data),
+              let results = try? JSONSerialization.jsonObject(with: cleaned) as? [[String: Any]]
+        else {
+            return .parseFailure
+        }
+
+        let viewerEntries = results.filter { entry in
+            guard let dataDict = entry["data"] as? [String: Any] else { return false }
+            return dataDict.keys.contains("viewer")
+        }
+        guard !viewerEntries.isEmpty else {
+            return .parseFailure
+        }
+
+        let entry = viewerEntries.first { entry in
+            guard let dataDict = entry["data"] as? [String: Any] else { return false }
+            return locatedUsage(in: dataDict["viewer"]) != nil
+        } ?? viewerEntries.first { isDeniedNullContainer($0) }
+          ?? viewerEntries[0]
+
+        guard let dataDict = entry["data"] as? [String: Any],
+              let viewer = dataDict["viewer"],
+              !(viewer is NSNull)
+        else {
+            return .signedOut
+        }
+
+        guard let usageLocation = locatedUsage(in: viewer) else {
+            return isDeniedNullContainer(entry) ? .deniedAccount : .parseFailure
+        }
+
+        if usageLocation.value is NSNull {
+            let expectedPath = usageLocation.isNested
+                ? ["viewer", "if_can_see_usage_limits", "rpcs", "getUsageInfo"]
+                : ["viewer", "rpcs", "getUsageInfo"]
+            let errors = entry["errors"] as? [[String: Any]] ?? []
+            let matching = errors.filter { ($0["path"] as? [String]) == expectedPath }
+            if !matching.isEmpty && matching.allSatisfy(isDeniedStatus) {
+                return .deniedAccount
+            }
+            return .parseFailure
+        }
+
+        guard let usage = usageLocation.value as? [String: Any],
+              let pools = usage["pools"] as? [[String: Any]]
+        else {
+            return .parseFailure
+        }
+
+        let fiveHour = parsePool(
+            type: "GXU_FIVE_HOURLY",
+            id: "gemini-app-5h",
+            title: GeminiAppUsageCopy.fiveHourTitle,
+            duration: fiveHourDuration,
+            in: pools,
+            now: now
+        )
+        let weekly = parsePool(
+            type: "GXU_WEEKLY",
+            id: "gemini-app-weekly",
+            title: GeminiAppUsageCopy.weeklyTitle,
+            duration: weeklyDuration,
+            in: pools,
+            now: now
+        )
+
+        var windows: [ServiceWindowReading] = []
+        if let fiveHour { windows.append(fiveHour) }
+        if let weekly { windows.append(weekly) }
+        guard !windows.isEmpty else {
+            return .noWindows
+        }
+
+        let planTitle = GeminiAppUsageCopy.planTitle(from: usage["subscriptionTier"] as? String)
+        return .ready(windows: windows, planTitle: planTitle)
+    }
+
+    private struct UsageLocation {
+        var isNested: Bool
+        var value: Any
+    }
+
+    private static func locatedUsage(in viewer: Any?) -> UsageLocation? {
+        guard let fields = viewer as? [String: Any] else { return nil }
+        if let limits = fields["if_can_see_usage_limits"] as? [String: Any],
+           let rpcs = limits["rpcs"] as? [String: Any],
+           let getUsageInfo = rpcs["getUsageInfo"] {
+            return UsageLocation(isNested: true, value: getUsageInfo)
+        }
+        if let rpcs = fields["rpcs"] as? [String: Any],
+           let getUsageInfo = rpcs["getUsageInfo"] {
+            return UsageLocation(isNested: false, value: getUsageInfo)
+        }
+        return nil
+    }
+
+    private static func isDeniedNullContainer(_ entry: [String: Any]) -> Bool {
+        guard let dataDict = entry["data"] as? [String: Any],
+              let viewer = dataDict["viewer"] as? [String: Any],
+              let limits = viewer["if_can_see_usage_limits"],
+              limits is NSNull
+        else { return false }
+        let errors = entry["errors"] as? [[String: Any]] ?? []
+        let denied = errors.filter { error in
+            guard let path = error["path"] as? [String], path.count >= 2 else { return false }
+            return path[0] == "viewer" && path[1] == "if_can_see_usage_limits"
+        }
+        return !denied.isEmpty && denied.allSatisfy(isDeniedStatus)
+    }
+
+    private static func isDeniedStatus(_ error: [String: Any]) -> Bool {
+        guard let extensions = error["extensions"] as? [String: Any],
+              let status = extensions["status"] as? [String: Any],
+              let code = QuotaParsing.number(from: status["code"])
+        else { return false }
+        let intCode = Int(code)
+        return intCode == 7 || intCode == 16
+    }
+
+    private static func parsePool(
+        type: String,
+        id: String,
+        title: String,
+        duration: TimeInterval,
+        in pools: [[String: Any]],
+        now: Date
+    ) -> ServiceWindowReading? {
+        guard let pool = pools.first(where: { ($0["poolType"] as? String) == type }),
+              let rawFraction = QuotaParsing.number(from: pool["percentageUsed"]),
+              rawFraction.isFinite,
+              rawFraction >= 0
+        else {
+            return nil
+        }
+        let clampedPercent = min(100, max(0, rawFraction * 100))
+        let shown = Double(Int(clampedPercent.rounded()))
+        let gxu = pool["gxu"] as? [String: Any]
+        let reset = QuotaParsing.validResetDate(
+            QuotaParsing.parseResetValue(gxu?["windowRefreshesAt"])
+        )
+        let start = reset?.addingTimeInterval(-duration)
+        return ServiceWindowReading(
+            id: id,
+            title: title,
+            usedPercent: shown,
+            pace: QuotaParsing.pace(usedPercent: shown, start: start, end: reset, now: now),
+            reset: reset,
+            periodStart: start,
+            unavailableMessage: nil
+        )
+    }
+
+    private static func strippingXSSIPrefix(_ data: Data) -> Data? {
+        guard var text = String(data: data, encoding: .utf8) else { return nil }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix(")]}'") {
+            text.removeFirst(4)
+            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return text.data(using: .utf8)
+    }
+
+    private static func placeholder(id: String, title: String, message: String) -> ServiceWindowReading {
+        ServiceWindowReading(
+            id: id,
+            title: title,
+            usedPercent: nil,
+            pace: nil,
+            reset: nil,
+            periodStart: nil,
+            unavailableMessage: message
+        )
     }
 }
