@@ -1383,7 +1383,7 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
         case .gemini:
             "Install Antigravity (`agy`) and sign in to your Google account. Shows Gemini and Claude & GPT limits when available."
         case .geminiApp:
-            "Sign in at gemini.google.com/usage in Safari (with Full Disk Access) or Google Chrome (allow “Chrome Safe Storage”), or paste a Cookie header below."
+            "Sign in at gemini.google.com/usage in Safari (allow AI Usage Meter in Full Disk Access) or Google Chrome (allow “Chrome Safe Storage”), or paste a Cookie header below."
         case .openai:
             "Install the OpenAI Codex CLI and run `codex login` in Terminal. Reads `~/.codex/auth.json` locally."
         case .copilot:

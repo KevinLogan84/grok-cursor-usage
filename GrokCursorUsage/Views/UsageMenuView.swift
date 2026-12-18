@@ -477,7 +477,7 @@ struct UsageMenuView: View {
 
             HStack(spacing: points(10)) {
                 if service == .grok || service == .geminiApp {
-                    Button(service == .grok ? "Full Disk Access (Grok.app)" : "Full Disk Access (Safari)") {
+                    Button(service == .grok ? "Full Disk Access (Grok.app)" : "Allow AI Usage Meter in Full Disk Access") {
                         Self.openFullDiskAccessSettings()
                     }
                     .font(MenuMetrics.font(12, scale: scale))
@@ -515,10 +515,11 @@ struct UsageMenuView: View {
     }
 
     private func connectionStatus(for service: AIService) -> ServiceConnectionState {
-        if quotas.hasReadyReading(for: service) {
-            return .connected
-        }
-        return AIServiceDetection.localState(for: service)
+        quotas.serviceConnectionState(
+            for: service,
+            isEnabled: services.isEnabled(service),
+            localState: AIServiceDetection.localState(for: service)
+        )
     }
 
     private func statusPill(_ state: ServiceConnectionState) -> some View {

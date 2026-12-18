@@ -3797,6 +3797,255 @@ actor ChromeSafeStorageSecrets {
     }
 }
 
+enum GeminiAppCookieHeader {
+    static let rotatableCookieNames: Set<String> = [
+        "__Secure-1PSIDTS",
+        "__Secure-3PSIDTS",
+        "__Secure-1PSIDCC",
+        "__Secure-3PSIDCC",
+        "SIDCC",
+    ]
+
+    static func parseHeader(_ header: String) -> [(name: String, value: String)] {
+        header.split(separator: ";").compactMap { rawPart in
+            let part = rawPart.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let eq = part.firstIndex(of: "=") else { return nil }
+            let name = part[..<eq].trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = part[part.index(after: eq)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, !value.isEmpty else { return nil }
+            return (name, value)
+        }
+    }
+
+    static func value(named name: String, in header: String) -> String? {
+        parseHeader(header).first { $0.name == name }?.value
+    }
+
+    static func sha256Hex(_ text: String) -> String {
+        CursorSHA256.hex(Data(text.utf8))
+    }
+
+    static func applyingOverlay(_ overlay: [String: String], to header: String) -> String {
+        let filtered = overlay.filter { rotatableCookieNames.contains($0.key) && !$0.value.isEmpty }
+        guard !filtered.isEmpty else { return header }
+
+        var appliedNames = Set<String>()
+        var pairs = parseHeader(header).map { pair -> (name: String, value: String) in
+            if let replacement = filtered[pair.name] {
+                appliedNames.insert(pair.name)
+                return (pair.name, replacement)
+            }
+            return pair
+        }
+        for name in filtered.keys.sorted() where !appliedNames.contains(name) {
+            if let value = filtered[name] {
+                pairs.append((name, value))
+            }
+        }
+        return pairs.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    }
+
+    static func parseSetCookies(_ setCookieHeaders: [String]) -> [String: String] {
+        var result: [String: String] = [:]
+        for header in setCookieHeaders {
+            let segments = header.split(separator: ";").map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            guard let first = segments.first,
+                  let eq = first.firstIndex(of: "=")
+            else { continue }
+            let isCleared = segments.dropFirst().contains { segment in
+                let lower = segment.lowercased()
+                if lower.hasPrefix("max-age="),
+                   let seconds = Int(lower.dropFirst(8).trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    return seconds <= 0
+                }
+                return false
+            }
+            guard !isCleared else { continue }
+            let name = first[..<eq].trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = first[first.index(after: eq)...].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard rotatableCookieNames.contains(name), !value.isEmpty else { continue }
+            result[name] = value
+        }
+        return result
+    }
+
+    static func rotateRequestHeader(from header: String) -> String? {
+        guard let psid = value(named: "__Secure-1PSID", in: header), !psid.isEmpty,
+              let psidts = value(named: "__Secure-1PSIDTS", in: header), !psidts.isEmpty
+        else { return nil }
+        return "__Secure-1PSID=\(psid); __Secure-1PSIDTS=\(psidts)"
+    }
+
+    static func responseSetCookies(from http: HTTPURLResponse, url: URL, now: Date = .now) -> [String] {
+        var stringHeaders: [String: String] = [:]
+        for (key, value) in http.allHeaderFields {
+            if let k = key as? String, let v = value as? String {
+                stringHeaders[k] = v
+            }
+        }
+        return HTTPCookie.cookies(withResponseHeaderFields: stringHeaders, for: url)
+            .filter { cookie in
+                guard rotatableCookieNames.contains(cookie.name), !cookie.value.isEmpty else {
+                    return false
+                }
+                if let expiresDate = cookie.expiresDate, expiresDate <= now {
+                    return false
+                }
+                return true
+            }
+            .map { "\($0.name)=\($0.value)" }
+    }
+}
+
+actor GeminiAppRotatedCookieStore {
+    static let keychainService = "com.grokcursorusage.geminiApp.rotatedCookies"
+    static let keychainAccount = "v1"
+    static let proactiveRotationInterval: TimeInterval = 10 * 60
+    static let minimumRetryInterval: TimeInterval = 65
+    static let maxEntries = 8
+
+    struct Entry: Codable, Sendable, Equatable {
+        var sourcePsidtsHash: String
+        var rotatedAt: Date
+        var lastRotateAttemptAt: Date?
+        var cookies: [String: String]
+    }
+
+    static let shared = GeminiAppRotatedCookieStore(persistToKeychain: true)
+
+    private let persistToKeychain: Bool
+    private var loadedFromKeychain = false
+    private var entries: [String: Entry] = [:]
+
+    init(persistToKeychain: Bool = false) {
+        self.persistToKeychain = persistToKeychain
+    }
+
+    func entry(for psidHash: String) -> Entry? {
+        ensureLoaded()
+        return entries[psidHash]
+    }
+
+    func recordRotateAttempt(
+        for psidHash: String,
+        sourcePsidtsHash: String,
+        fallbackRotatedAt: Date,
+        at now: Date
+    ) {
+        ensureLoaded()
+        if var existing = entries[psidHash], existing.sourcePsidtsHash == sourcePsidtsHash {
+            existing.lastRotateAttemptAt = now
+            entries[psidHash] = existing
+        } else {
+            entries[psidHash] = Entry(
+                sourcePsidtsHash: sourcePsidtsHash,
+                rotatedAt: fallbackRotatedAt,
+                lastRotateAttemptAt: now,
+                cookies: [:]
+            )
+        }
+        trimAndSave()
+    }
+
+    func upsert(
+        psidHash: String,
+        sourcePsidtsHash: String,
+        newCookies: [String: String],
+        psidtsWasRotated: Bool,
+        initialRotatedAt: Date,
+        now: Date
+    ) {
+        ensureLoaded()
+        let filtered = newCookies.filter {
+            GeminiAppCookieHeader.rotatableCookieNames.contains($0.key) && !$0.value.isEmpty
+        }
+        guard !filtered.isEmpty else { return }
+
+        if var existing = entries[psidHash], existing.sourcePsidtsHash == sourcePsidtsHash {
+            for (key, value) in filtered {
+                existing.cookies[key] = value
+            }
+            if psidtsWasRotated {
+                existing.rotatedAt = now
+            }
+            entries[psidHash] = existing
+        } else {
+            entries[psidHash] = Entry(
+                sourcePsidtsHash: sourcePsidtsHash,
+                rotatedAt: psidtsWasRotated ? now : initialRotatedAt,
+                lastRotateAttemptAt: nil,
+                cookies: filtered
+            )
+        }
+        trimAndSave()
+    }
+
+    func remove(for psidHash: String) {
+        ensureLoaded()
+        guard entries.removeValue(forKey: psidHash) != nil else { return }
+        saveToKeychainIfNeeded()
+    }
+
+    private func ensureLoaded() {
+        guard !loadedFromKeychain else { return }
+        loadedFromKeychain = true
+        guard persistToKeychain else { return }
+        #if canImport(Security) && os(macOS)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: Self.keychainAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess,
+              let data = item as? Data,
+              let decoded = try? JSONDecoder().decode([String: Entry].self, from: data)
+        else { return }
+        entries = decoded
+        #endif
+    }
+
+    private func trimAndSave() {
+        if entries.count > Self.maxEntries {
+            let keptKeys = entries
+                .sorted { $0.value.rotatedAt > $1.value.rotatedAt }
+                .prefix(Self.maxEntries)
+                .map(\.key)
+            let kept = Set(keptKeys)
+            entries = entries.filter { kept.contains($0.key) }
+        }
+        saveToKeychainIfNeeded()
+    }
+
+    private func saveToKeychainIfNeeded() {
+        guard persistToKeychain else { return }
+        #if canImport(Security) && os(macOS)
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: Self.keychainService,
+            kSecAttrAccount as String: Self.keychainAccount,
+        ]
+        if entries.isEmpty {
+            SecItemDelete(baseQuery as CFDictionary)
+            return
+        }
+        guard let data = try? JSONEncoder().encode(entries) else { return }
+        let attributes: [String: Any] = [kSecValueData as String: data]
+        let status = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            var addQuery = baseQuery
+            addQuery[kSecValueData as String] = data
+            SecItemAdd(addQuery as CFDictionary, nil)
+        }
+        #endif
+    }
+}
+
 enum GeminiAppBrowserCookies {
     static let authCookieNames: Set<String> = ["__Secure-1PSID", "__Secure-3PSID", "SID", "SAPISID"]
 
@@ -3847,11 +4096,24 @@ enum GeminiAppBrowserCookies {
             || !FileManager.default.isReadableFile(atPath: safariData.path)
     }
 
+    struct Session: Sendable, Equatable {
+        var source: String
+        var header: String
+        var psidtsUpdatedAt: Date?
+    }
+
     static func safariCookieHeaders(
         userHome: URL = FileManager.default.homeDirectoryForCurrentUser,
         now: Date = .now
     ) -> [String] {
-        safariCookieFiles(userHome: userHome).compactMap { url -> String? in
+        safariSessions(userHome: userHome, now: now).map(\.header)
+    }
+
+    static func safariSessions(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser,
+        now: Date = .now
+    ) -> [Session] {
+        safariCookieFiles(userHome: userHome).compactMap { url -> Session? in
             guard let data = try? Data(contentsOf: url) else { return nil }
             let cookies = SafariBinaryCookies.parse(data).filter {
                 isAllowedHost($0.domain) && isAllowedPath($0.path) && GrokAppSession.isLive($0, now: now)
@@ -3860,7 +4122,11 @@ enum GeminiAppBrowserCookies {
             guard deduped.contains(where: { authCookieNames.contains($0.name) }) else {
                 return nil
             }
-            return GrokAppSession.cookieHeader(from: deduped)
+            guard let header = GrokAppSession.cookieHeader(from: deduped), !header.isEmpty else {
+                return nil
+            }
+            let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            return Session(source: "safari", header: header, psidtsUpdatedAt: mtime)
         }
     }
 
@@ -3928,6 +4194,7 @@ enum GeminiAppBrowserCookies {
         var path: String
         var value: String
         var encryptedHex: String
+        var lastUpdateUTC: Int64
     }
 
     struct ChromeProfileCookies {
@@ -3957,6 +4224,15 @@ enum GeminiAppBrowserCookies {
         now: Date = .now,
         secrets: ChromeSafeStorageSecrets = .shared
     ) async -> (headers: [String], keychainDenied: Bool, dbCount: Int) {
+        let result = await chromeSessions(userHome: userHome, now: now, secrets: secrets)
+        return (result.sessions.map(\.header), result.keychainDenied, result.dbCount)
+    }
+
+    static func chromeSessions(
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser,
+        now: Date = .now,
+        secrets: ChromeSafeStorageSecrets = .shared
+    ) async -> (sessions: [Session], keychainDenied: Bool, dbCount: Int) {
         let databases = chromeCookieDatabases(userHome: userHome)
         guard !databases.isEmpty else { return ([], false, 0) }
 
@@ -3988,9 +4264,10 @@ enum GeminiAppBrowserCookies {
             }
         }
 
-        let headers = profiles.compactMap { profile -> String? in
+        let sessions = profiles.compactMap { profile -> Session? in
             var pairs: [(String, String)] = []
             var seenNames = Set<String>()
+            var psidtsUpdatedAt: Date?
             let ordered = profile.rows.sorted { lhs, rhs in
                 let leftGemini = lhs.hostKey.lowercased().contains("gemini.google.com")
                 let rightGemini = rhs.hostKey.lowercased().contains("gemini.google.com")
@@ -4017,20 +4294,26 @@ enum GeminiAppBrowserCookies {
                 guard let value, !value.isEmpty else { continue }
                 if seenNames.insert(row.name).inserted {
                     pairs.append((row.name, value))
+                    if row.name == "__Secure-1PSIDTS" {
+                        psidtsUpdatedAt = chromeDate(fromMicros: row.lastUpdateUTC)
+                    }
                 }
             }
             guard pairs.contains(where: { authCookieNames.contains($0.0) }) else {
                 return nil
             }
-            return pairs.map { "\($0.0)=\($0.1)" }.joined(separator: "; ")
+            let header = pairs.map { "\($0.0)=\($0.1)" }.joined(separator: "; ")
+            return Session(source: "chrome", header: header, psidtsUpdatedAt: psidtsUpdatedAt)
         }
-        return (headers, keychainDenied && headers.isEmpty, databases.count)
+        return (sessions, keychainDenied && sessions.isEmpty, databases.count)
     }
 
     private static func readChromeProfile(at database: URL, now: Date) -> ChromeProfileCookies? {
         let cutoff = chromeMicros(from: now)
-        let rowsSQL = "SELECT host_key, name, path, value, hex(encrypted_value) AS encrypted_hex FROM cookies WHERE host_key IN ('gemini.google.com', '.gemini.google.com', 'google.com', '.google.com') AND (path = '' OR path = '/' OR path LIKE '/u/%') AND (expires_utc = 0 OR expires_utc > \(cutoff));"
-        guard let rowsOutput = CursorStateStore.query(sql: rowsSQL, database: database, json: true),
+        let fullSQL = "SELECT host_key, name, path, value, hex(encrypted_value) AS encrypted_hex, last_update_utc FROM cookies WHERE host_key IN ('gemini.google.com', '.gemini.google.com', 'google.com', '.google.com') AND (path = '' OR path = '/' OR path LIKE '/u/%') AND (expires_utc = 0 OR expires_utc > \(cutoff));"
+        let legacySQL = "SELECT host_key, name, path, value, hex(encrypted_value) AS encrypted_hex FROM cookies WHERE host_key IN ('gemini.google.com', '.gemini.google.com', 'google.com', '.google.com') AND (path = '' OR path = '/' OR path LIKE '/u/%') AND (expires_utc = 0 OR expires_utc > \(cutoff));"
+        guard let rowsOutput = CursorStateStore.query(sql: fullSQL, database: database, json: true)
+                ?? CursorStateStore.query(sql: legacySQL, database: database, json: true),
               let rowsData = rowsOutput.data(using: .utf8),
               let jsonRows = try? JSONSerialization.jsonObject(with: rowsData) as? [[String: Any]]
         else { return nil }
@@ -4046,12 +4329,21 @@ enum GeminiAppBrowserCookies {
             else { return nil }
             let path = (entry["path"] as? String) ?? "/"
             guard isAllowedPath(path) else { return nil }
+            let lastUpdateUTC: Int64
+            if let num = entry["last_update_utc"] as? NSNumber {
+                lastUpdateUTC = num.int64Value
+            } else if let text = entry["last_update_utc"] as? String, let parsed = Int64(text) {
+                lastUpdateUTC = parsed
+            } else {
+                lastUpdateUTC = 0
+            }
             return ChromeCookieRow(
                 hostKey: hostKey,
                 name: name,
                 path: path,
                 value: (entry["value"] as? String) ?? "",
-                encryptedHex: (entry["encrypted_hex"] as? String) ?? ""
+                encryptedHex: (entry["encrypted_hex"] as? String) ?? "",
+                lastUpdateUTC: lastUpdateUTC
             )
         }
         return ChromeProfileCookies(dbVersion: dbVersion, rows: rows)
@@ -4060,6 +4352,14 @@ enum GeminiAppBrowserCookies {
     private static func chromeMicros(from date: Date) -> Int64 {
         let chromeEpochOffset: TimeInterval = 11_644_473_600
         return Int64((date.timeIntervalSince1970 + chromeEpochOffset) * 1_000_000)
+    }
+
+    private static func chromeDate(fromMicros micros: Int64) -> Date? {
+        guard micros > 0 else { return nil }
+        let chromeEpochOffset: TimeInterval = 11_644_473_600
+        let seconds = (Double(micros) / 1_000_000.0) - chromeEpochOffset
+        guard seconds > 0 else { return nil }
+        return Date(timeIntervalSince1970: seconds)
     }
 
     private static func dataFromHex(_ hex: String) -> Data? {
@@ -4097,12 +4397,15 @@ enum GeminiAppQuotaClient {
     struct Response: Sendable, Equatable {
         var statusCode: Int
         var data: Data
-        var locationHeader: String?
+        var locationHeader: String? = nil
+        var setCookies: [String] = []
     }
 
     static let querySignature = "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg="
     static let variablesJSON = "{\"g1Request\":{\"entrypoints\":[\"GEMINI_USAGE_SETTINGS_UPGRADE_BANNER\"]},\"workspaceRequest\":{\"recommendationsForSurfaceRequests\":[]},\"includeUsageLimits\":true}"
-    static let permissionBlockedMessage = "Grant Full Disk Access for Safari, allow Chrome access, or paste a Cookie header in Services"
+    static let rotateCookiesURL = URL(string: "https://accounts.google.com/RotateCookies")!
+    static let rotateCookiesBody = Data("[000,\"-0000000000000000000\"]".utf8)
+    static let permissionBlockedMessage = "Allow AI Usage Meter in Full Disk Access (for Safari), allow Chrome access, or paste a Cookie header in Services"
 
     #if canImport(OSLog)
     private static let log = Logger(subsystem: "com.grokcursorusage", category: "gemini-app")
@@ -4171,49 +4474,51 @@ enum GeminiAppQuotaClient {
         return components.url
     }
 
+    private enum PrefixAttemptOutcome {
+        case payload(windows: [ServiceWindowReading], plan: String?, setCookies: [String])
+        case terminalUnavailable(GeminiAppUsageFetch)
+        case nonAuthFailure(GeminiAppUsageFetch)
+        case authRejected
+    }
+
     static func fetchUsage(
         defaults: UserDefaults = .standard,
         userHome: URL = FileManager.default.homeDirectoryForCurrentUser,
         now: Date = .now,
         secrets: ChromeSafeStorageSecrets = .shared,
         sessionsOverride: [String]? = nil,
-        perform: (@Sendable (URL, String) async -> Response?)? = nil
+        rotationStore: GeminiAppRotatedCookieStore? = nil,
+        perform: (@Sendable (URL, String) async -> Response?)? = nil,
+        rotate: (@Sendable (String) async -> Response?)? = nil
     ) async -> GeminiAppUsageFetch {
         let prefixes = GeminiAppSettings.accountPrefixes(
             accountIndex: GeminiAppSettings.accountIndex(defaults: defaults)
         )
 
-        struct CandidateSession {
-            var source: String
-            var header: String
-        }
-
-        let candidateSessions: [CandidateSession]
+        let candidateSessions: [GeminiAppBrowserCookies.Session]
         let chromeKeychainDenied: Bool
         let permissionsBlocked: Bool
         if let sessionsOverride {
-            candidateSessions = sessionsOverride.map { CandidateSession(source: "override", header: $0) }
+            candidateSessions = sessionsOverride.map {
+                GeminiAppBrowserCookies.Session(source: "override", header: $0, psidtsUpdatedAt: nil)
+            }
             chromeKeychainDenied = false
             permissionsBlocked = false
         } else {
-            var collected: [CandidateSession] = []
+            var collected: [GeminiAppBrowserCookies.Session] = []
             let manual = GeminiAppSettings.loadManualCookieHeader(defaults: defaults)
             if let manual {
-                collected.append(CandidateSession(source: "manual", header: manual))
+                collected.append(GeminiAppBrowserCookies.Session(source: "manual", header: manual, psidtsUpdatedAt: nil))
             }
             let safariFiles = GeminiAppBrowserCookies.safariCookieFiles(userHome: userHome)
-            let safariHeaders = GeminiAppBrowserCookies.safariCookieHeaders(userHome: userHome, now: now)
-            for header in safariHeaders {
-                collected.append(CandidateSession(source: "safari", header: header))
-            }
-            let chrome = await GeminiAppBrowserCookies.chromeCookieHeaders(
+            let safariSessions = GeminiAppBrowserCookies.safariSessions(userHome: userHome, now: now)
+            collected.append(contentsOf: safariSessions)
+            let chrome = await GeminiAppBrowserCookies.chromeSessions(
                 userHome: userHome,
                 now: now,
                 secrets: secrets
             )
-            for header in chrome.headers {
-                collected.append(CandidateSession(source: "chrome", header: header))
-            }
+            collected.append(contentsOf: chrome.sessions)
             chromeKeychainDenied = chrome.keychainDenied
             let safariBlocked = GeminiAppBrowserCookies.isSafariPermissionBlocked(userHome: userHome)
             let chromeBlocked = GeminiAppBrowserCookies.isChromePermissionBlocked(userHome: userHome)
@@ -4221,103 +4526,225 @@ enum GeminiAppQuotaClient {
             candidateSessions = collected
 
             #if canImport(OSLog)
-            log.info(
-                "sources manual=\(manual != nil, privacy: .public) safariFiles=\(safariFiles.count, privacy: .public) safariHeaders=\(safariHeaders.count, privacy: .public) safariBlocked=\(safariBlocked, privacy: .public) chromeDBs=\(chrome.dbCount, privacy: .public) chromeHeaders=\(chrome.headers.count, privacy: .public) chromeBlocked=\(chromeBlocked, privacy: .public) chromeKeychainDenied=\(chrome.keychainDenied, privacy: .public)"
+            log.notice(
+                "sources manual=\(manual != nil, privacy: .public) safariFiles=\(safariFiles.count, privacy: .public) safariHeaders=\(safariSessions.count, privacy: .public) safariBlocked=\(safariBlocked, privacy: .public) chromeDBs=\(chrome.dbCount, privacy: .public) chromeHeaders=\(chrome.sessions.count, privacy: .public) chromeBlocked=\(chromeBlocked, privacy: .public) chromeKeychainDenied=\(chrome.keychainDenied, privacy: .public)"
             )
             #endif
         }
 
+        let activeStore: GeminiAppRotatedCookieStore? = rotationStore ?? (sessionsOverride == nil ? .shared : nil)
+
         var attempted = false
         var fallbackFailure: GeminiAppUsageFetch?
 
+        func recordFallbackIfNeeded(_ failure: GeminiAppUsageFetch) {
+            if fallbackFailure == nil {
+                fallbackFailure = failure
+            }
+        }
+
+        func seedStoreOnReady(
+            headerUsed: String,
+            responseSetCookies: [String],
+            psidHash: String?,
+            diskPsidtsHash: String,
+            baselineRotatedAt: Date
+        ) async {
+            guard let activeStore, let psidHash else { return }
+            var seedCookies = GeminiAppCookieHeader.parseSetCookies(responseSetCookies)
+            let respRotatedPsidts = seedCookies["__Secure-1PSIDTS"] != nil
+            if seedCookies["__Secure-1PSIDTS"] == nil,
+               let current1 = GeminiAppCookieHeader.value(named: "__Secure-1PSIDTS", in: headerUsed) {
+                seedCookies["__Secure-1PSIDTS"] = current1
+            }
+            if seedCookies["__Secure-3PSIDTS"] == nil,
+               let current3 = GeminiAppCookieHeader.value(named: "__Secure-3PSIDTS", in: headerUsed) {
+                seedCookies["__Secure-3PSIDTS"] = current3
+            }
+            await activeStore.upsert(
+                psidHash: psidHash,
+                sourcePsidtsHash: diskPsidtsHash,
+                newCookies: seedCookies,
+                psidtsWasRotated: respRotatedPsidts,
+                initialRotatedAt: baselineRotatedAt,
+                now: now
+            )
+        }
+
         for candidate in candidateSessions {
             attempted = true
-            for prefix in prefixes {
-                guard let url = requestURL(prefix: prefix) else { continue }
-                guard let response = await sendWithTransientRetry(url: url, cookieHeader: candidate.header, perform: perform) else {
-                    #if canImport(OSLog)
-                    log.info("attempt source=\(candidate.source, privacy: .public) prefix=\(prefix, privacy: .public) status=nil")
-                    #endif
-                    if fallbackFailure == nil {
-                        fallbackFailure = .unavailable(GeminiAppUsageCopy.unreachable)
-                    }
-                    break
-                }
+            let psid = GeminiAppCookieHeader.value(named: "__Secure-1PSID", in: candidate.header)
+            let diskPsidts = GeminiAppCookieHeader.value(named: "__Secure-1PSIDTS", in: candidate.header)
+            let psidHash = psid.map(GeminiAppCookieHeader.sha256Hex)
+            let diskPsidtsHash = diskPsidts.map(GeminiAppCookieHeader.sha256Hex) ?? ""
 
-                if [301, 302, 303, 307, 308].contains(response.statusCode) {
-                    let location = response.locationHeader ?? ""
-                    let redirectHost = URL(string: location)?.host ?? "none"
-                    #if canImport(OSLog)
-                    log.info("attempt source=\(candidate.source, privacy: .public) prefix=\(prefix, privacy: .public) status=\(response.statusCode, privacy: .public) redirectHost=\(redirectHost, privacy: .public)")
-                    #endif
-                    if isSorryVerificationRedirect(location) {
-                        return .unavailable(GeminiAppUsageCopy.verificationRequired)
-                    }
-                    if isGoogleAccountsRedirect(location) {
-                        break
-                    }
-                    if fallbackFailure == nil {
-                        fallbackFailure = .unavailable(GeminiAppUsageCopy.unreachable)
-                    }
-                    break
-                }
+            let cached: GeminiAppRotatedCookieStore.Entry? = if let activeStore, let psidHash {
+                await activeStore.entry(for: psidHash)
+            } else {
+                nil
+            }
+            let sameDiskSource = (cached != nil && cached?.sourcePsidtsHash == diskPsidtsHash)
+            var workingHeader = sameDiskSource
+                ? GeminiAppCookieHeader.applyingOverlay(cached!.cookies, to: candidate.header)
+                : candidate.header
+            let baselineRotatedAt = sameDiskSource ? cached!.rotatedAt : (candidate.psidtsUpdatedAt ?? now)
+            let lastAttempt = sameDiskSource ? cached?.lastRotateAttemptAt : nil
+            let canAttemptRotate = lastAttempt == nil
+                || now.timeIntervalSince(lastAttempt!) >= GeminiAppRotatedCookieStore.minimumRetryInterval
+            var didAttemptRotateThisFetch = false
 
-                if response.statusCode == 401 || response.statusCode == 403 {
-                    #if canImport(OSLog)
-                    log.info("attempt source=\(candidate.source, privacy: .public) prefix=\(prefix, privacy: .public) status=\(response.statusCode, privacy: .public)")
-                    #endif
-                    break
-                }
-                if response.statusCode == 429 {
-                    #if canImport(OSLog)
-                    log.info("attempt source=\(candidate.source, privacy: .public) prefix=\(prefix, privacy: .public) status=429")
-                    #endif
-                    return .unavailable(GeminiAppUsageCopy.rateLimited)
-                }
-                if response.statusCode != 200 {
-                    #if canImport(OSLog)
-                    log.info("attempt source=\(candidate.source, privacy: .public) prefix=\(prefix, privacy: .public) status=\(response.statusCode, privacy: .public)")
-                    #endif
-                    if fallbackFailure == nil {
-                        fallbackFailure = .unavailable(GeminiAppUsageCopy.unreachable)
-                    }
-                    break
-                }
-
-                if let text = String(data: response.data, encoding: .utf8),
-                   text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
-                    #if canImport(OSLog)
-                    log.info("attempt source=\(candidate.source, privacy: .public) prefix=\(prefix, privacy: .public) status=200 htmlBody=true")
-                    #endif
-                    break
-                }
-
-                let outcome = GeminiAppUsageParsing.parse(from: response.data, now: now)
+            if let activeStore,
+               let psidHash,
+               now.timeIntervalSince(baselineRotatedAt) >= GeminiAppRotatedCookieStore.proactiveRotationInterval,
+               canAttemptRotate,
+               GeminiAppCookieHeader.rotateRequestHeader(from: workingHeader) != nil {
+                didAttemptRotateThisFetch = true
+                await activeStore.recordRotateAttempt(
+                    for: psidHash,
+                    sourcePsidtsHash: diskPsidtsHash,
+                    fallbackRotatedAt: baselineRotatedAt,
+                    at: now
+                )
+                let rotResp = await rotateHTTP(cookieHeader: workingHeader, rotate: rotate)
+                let rotated = GeminiAppCookieHeader.parseSetCookies(rotResp?.setCookies ?? [])
+                let gotPsidts = rotated["__Secure-1PSIDTS"] != nil
                 #if canImport(OSLog)
-                let outcomeLabel: String = switch outcome {
-                case .ready(let windows, let plan): "ready(windows=\(windows.count),plan=\(plan ?? "nil"))"
-                case .deniedAccount: "deniedAccount"
-                case .signedOut: "signedOut"
-                case .noWindows: "noWindows"
-                case .parseFailure: "parseFailure(bytes=\(response.data.count))"
-                }
-                log.info("attempt source=\(candidate.source, privacy: .public) prefix=\(prefix, privacy: .public) status=200 parse=\(outcomeLabel, privacy: .public)")
+                let rotStatus = rotResp.map { String($0.statusCode) } ?? "nil"
+                log.notice(
+                    "rotate stage=proactive source=\(candidate.source, privacy: .public) status=\(rotStatus, privacy: .public) gotPsidts=\(gotPsidts, privacy: .public)"
+                )
                 #endif
+                if rotResp?.statusCode == 200, !rotated.isEmpty {
+                    await activeStore.upsert(
+                        psidHash: psidHash,
+                        sourcePsidtsHash: diskPsidtsHash,
+                        newCookies: rotated,
+                        psidtsWasRotated: gotPsidts,
+                        initialRotatedAt: baselineRotatedAt,
+                        now: now
+                    )
+                    workingHeader = GeminiAppCookieHeader.applyingOverlay(rotated, to: workingHeader)
+                } else if rotResp?.statusCode == 401 || rotResp?.statusCode == 403, sameDiskSource {
+                    await activeStore.remove(for: psidHash)
+                    workingHeader = candidate.header
+                }
+            }
 
-                switch outcome {
-                case .ready(let windows, let plan):
-                    return .payload(windows: windows, plan: plan)
-                case .deniedAccount:
-                    continue
-                case .signedOut:
-                    break
-                case .noWindows:
-                    return .unavailable(GeminiAppUsageCopy.noWindows)
-                case .parseFailure:
-                    if fallbackFailure == nil {
-                        fallbackFailure = .unavailable(GeminiAppUsageCopy.unreadable)
+            let firstAttemptHeader = workingHeader
+            let outcome = await attemptPrefixes(
+                prefixes: prefixes,
+                header: workingHeader,
+                source: candidate.source,
+                now: now,
+                perform: perform
+            )
+
+            switch outcome {
+            case .payload(let windows, let plan, let setCookies):
+                await seedStoreOnReady(
+                    headerUsed: workingHeader,
+                    responseSetCookies: setCookies,
+                    psidHash: psidHash,
+                    diskPsidtsHash: diskPsidtsHash,
+                    baselineRotatedAt: baselineRotatedAt
+                )
+                return .payload(windows: windows, plan: plan)
+            case .terminalUnavailable(let fetch):
+                return fetch
+            case .nonAuthFailure(let fetch):
+                recordFallbackIfNeeded(fetch)
+                continue
+            case .authRejected:
+                var stillAuthRejected = true
+                if !didAttemptRotateThisFetch,
+                   let activeStore,
+                   let psidHash,
+                   canAttemptRotate,
+                   GeminiAppCookieHeader.rotateRequestHeader(from: workingHeader) != nil {
+                    didAttemptRotateThisFetch = true
+                    await activeStore.recordRotateAttempt(
+                        for: psidHash,
+                        sourcePsidtsHash: diskPsidtsHash,
+                        fallbackRotatedAt: baselineRotatedAt,
+                        at: now
+                    )
+                    let rotResp = await rotateHTTP(cookieHeader: workingHeader, rotate: rotate)
+                    let rotated = GeminiAppCookieHeader.parseSetCookies(rotResp?.setCookies ?? [])
+                    let newTs = rotated["__Secure-1PSIDTS"]
+                    let currentTs = GeminiAppCookieHeader.value(named: "__Secure-1PSIDTS", in: workingHeader)
+                    let gotFreshPsidts = newTs != nil && newTs != currentTs
+                    #if canImport(OSLog)
+                    let rotStatus = rotResp.map { String($0.statusCode) } ?? "nil"
+                    log.notice(
+                        "rotate stage=reactive source=\(candidate.source, privacy: .public) status=\(rotStatus, privacy: .public) gotPsidts=\(gotFreshPsidts, privacy: .public)"
+                    )
+                    #endif
+                    if rotResp?.statusCode == 200, gotFreshPsidts {
+                        await activeStore.upsert(
+                            psidHash: psidHash,
+                            sourcePsidtsHash: diskPsidtsHash,
+                            newCookies: rotated,
+                            psidtsWasRotated: true,
+                            initialRotatedAt: baselineRotatedAt,
+                            now: now
+                        )
+                        workingHeader = GeminiAppCookieHeader.applyingOverlay(rotated, to: workingHeader)
+                        let retryOutcome = await attemptPrefixes(
+                            prefixes: prefixes,
+                            header: workingHeader,
+                            source: candidate.source,
+                            now: now,
+                            perform: perform
+                        )
+                        switch retryOutcome {
+                        case .payload(let windows, let plan, let setCookies):
+                            await seedStoreOnReady(
+                                headerUsed: workingHeader,
+                                responseSetCookies: setCookies,
+                                psidHash: psidHash,
+                                diskPsidtsHash: diskPsidtsHash,
+                                baselineRotatedAt: now
+                            )
+                            return .payload(windows: windows, plan: plan)
+                        case .terminalUnavailable(let fetch):
+                            return fetch
+                        case .nonAuthFailure(let fetch):
+                            recordFallbackIfNeeded(fetch)
+                            stillAuthRejected = false
+                        case .authRejected:
+                            stillAuthRejected = true
+                        }
                     }
-                    break
+                }
+
+                if stillAuthRejected, sameDiskSource, let activeStore, let psidHash {
+                    await activeStore.remove(for: psidHash)
+                    if firstAttemptHeader != candidate.header {
+                        let rawOutcome = await attemptPrefixes(
+                            prefixes: prefixes,
+                            header: candidate.header,
+                            source: candidate.source,
+                            now: now,
+                            perform: perform
+                        )
+                        switch rawOutcome {
+                        case .payload(let windows, let plan, let setCookies):
+                            await seedStoreOnReady(
+                                headerUsed: candidate.header,
+                                responseSetCookies: setCookies,
+                                psidHash: psidHash,
+                                diskPsidtsHash: diskPsidtsHash,
+                                baselineRotatedAt: candidate.psidtsUpdatedAt ?? now
+                            )
+                            return .payload(windows: windows, plan: plan)
+                        case .terminalUnavailable(let fetch):
+                            return fetch
+                        case .nonAuthFailure(let fetch):
+                            recordFallbackIfNeeded(fetch)
+                        case .authRejected:
+                            break
+                        }
+                    }
                 }
             }
         }
@@ -4335,6 +4762,123 @@ enum GeminiAppQuotaClient {
             return .unavailable(permissionBlockedMessage)
         }
         return .unavailable(GeminiAppUsageCopy.signIn)
+    }
+
+    private static func attemptPrefixes(
+        prefixes: [String],
+        header: String,
+        source: String,
+        now: Date,
+        perform: (@Sendable (URL, String) async -> Response?)?
+    ) async -> PrefixAttemptOutcome {
+        for prefix in prefixes {
+            guard let url = requestURL(prefix: prefix) else { continue }
+            guard let response = await sendWithTransientRetry(url: url, cookieHeader: header, perform: perform) else {
+                #if canImport(OSLog)
+                log.notice("attempt source=\(source, privacy: .public) prefix=\(prefix, privacy: .public) status=nil")
+                #endif
+                return .nonAuthFailure(.unavailable(GeminiAppUsageCopy.unreachable))
+            }
+
+            if [301, 302, 303, 307, 308].contains(response.statusCode) {
+                let location = response.locationHeader ?? ""
+                let redirectHost = URL(string: location)?.host ?? "none"
+                #if canImport(OSLog)
+                log.notice("attempt source=\(source, privacy: .public) prefix=\(prefix, privacy: .public) status=\(response.statusCode, privacy: .public) redirectHost=\(redirectHost, privacy: .public)")
+                #endif
+                if isSorryVerificationRedirect(location) {
+                    return .terminalUnavailable(.unavailable(GeminiAppUsageCopy.verificationRequired))
+                }
+                if isGoogleAccountsRedirect(location) {
+                    return .authRejected
+                }
+                return .nonAuthFailure(.unavailable(GeminiAppUsageCopy.unreachable))
+            }
+
+            if response.statusCode == 401 || response.statusCode == 403 {
+                #if canImport(OSLog)
+                log.notice("attempt source=\(source, privacy: .public) prefix=\(prefix, privacy: .public) status=\(response.statusCode, privacy: .public)")
+                #endif
+                return .authRejected
+            }
+            if response.statusCode == 429 {
+                #if canImport(OSLog)
+                log.notice("attempt source=\(source, privacy: .public) prefix=\(prefix, privacy: .public) status=429")
+                #endif
+                return .terminalUnavailable(.unavailable(GeminiAppUsageCopy.rateLimited))
+            }
+            if response.statusCode != 200 {
+                #if canImport(OSLog)
+                log.notice("attempt source=\(source, privacy: .public) prefix=\(prefix, privacy: .public) status=\(response.statusCode, privacy: .public)")
+                #endif
+                return .nonAuthFailure(.unavailable(GeminiAppUsageCopy.unreachable))
+            }
+
+            if let text = String(data: response.data, encoding: .utf8),
+               text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<") {
+                #if canImport(OSLog)
+                log.notice("attempt source=\(source, privacy: .public) prefix=\(prefix, privacy: .public) status=200 htmlBody=true")
+                #endif
+                return .authRejected
+            }
+
+            let outcome = GeminiAppUsageParsing.parse(from: response.data, now: now)
+            #if canImport(OSLog)
+            let outcomeLabel: String = switch outcome {
+            case .ready(let windows, let plan): "ready(windows=\(windows.count),plan=\(plan ?? "nil"))"
+            case .deniedAccount: "deniedAccount"
+            case .signedOut: "signedOut"
+            case .noWindows: "noWindows"
+            case .parseFailure: "parseFailure(bytes=\(response.data.count))"
+            }
+            log.notice("attempt source=\(source, privacy: .public) prefix=\(prefix, privacy: .public) status=200 parse=\(outcomeLabel, privacy: .public)")
+            #endif
+
+            switch outcome {
+            case .ready(let windows, let plan):
+                return .payload(windows: windows, plan: plan, setCookies: response.setCookies)
+            case .deniedAccount:
+                continue
+            case .signedOut:
+                return .authRejected
+            case .noWindows:
+                return .terminalUnavailable(.unavailable(GeminiAppUsageCopy.noWindows))
+            case .parseFailure:
+                return .nonAuthFailure(.unavailable(GeminiAppUsageCopy.unreadable))
+            }
+        }
+        return .authRejected
+    }
+
+    private static func rotateHTTP(
+        cookieHeader: String,
+        rotate: (@Sendable (String) async -> Response?)?
+    ) async -> Response? {
+        guard let pair = GeminiAppCookieHeader.rotateRequestHeader(from: cookieHeader) else {
+            return nil
+        }
+        if let rotate {
+            return await rotate(pair)
+        }
+        var request = URLRequest(url: rotateCookiesURL)
+        request.httpMethod = "POST"
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 20
+        request.httpShouldHandleCookies = false
+        request.httpBody = rotateCookiesBody
+        request.setValue(pair, forHTTPHeaderField: "Cookie")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("https://accounts.google.com", forHTTPHeaderField: "Origin")
+        request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse
+        else { return nil }
+        return Response(
+            statusCode: http.statusCode,
+            data: data,
+            locationHeader: http.value(forHTTPHeaderField: "Location"),
+            setCookies: GeminiAppCookieHeader.responseSetCookies(from: http, url: rotateCookiesURL)
+        )
     }
 
     private static func sendWithTransientRetry(
@@ -4378,7 +4922,8 @@ enum GeminiAppQuotaClient {
         return Response(
             statusCode: http.statusCode,
             data: data,
-            locationHeader: http.value(forHTTPHeaderField: "Location")
+            locationHeader: http.value(forHTTPHeaderField: "Location"),
+            setCookies: GeminiAppCookieHeader.responseSetCookies(from: http, url: url)
         )
     }
 

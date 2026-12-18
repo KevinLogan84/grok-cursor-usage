@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.2] - 2026-12-18
+
+### Fixed
+
+- Added proactive (`accounts.google.com/RotateCookies`) and reactive on-demand session cookie rotation for **Gemini App** (`gemini.google.com/usage`) with Keychain-backed persistence for rotated `__Secure-1PSIDTS` / `SIDCC` cookies so tracking keeps working when Chrome or Safari stays closed past short-lived cookie TTLs.
+- Reflected live fetch failures in **Services** status pills (showing `Sign in` instead of `Connected` when an enabled service's live fetch fails) and clarified the Full Disk Access button label to name `AI Usage Meter`.
+
 ## [2.3.1] - 2026-12-16
 
 ### Fixed

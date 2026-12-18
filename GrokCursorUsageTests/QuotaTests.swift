@@ -3773,6 +3773,257 @@ private func hungCommandScript() throws -> URL {
     }
 
     @Test
+    func geminiAppCookieHeaderParsesMergesAndBuildsRotatePair() {
+        let base = "__Secure-1PSID=psid-value; SID=sid-value; __Secure-1PSIDTS=old-ts; SAPISID=sapi"
+        #expect(GeminiAppCookieHeader.value(named: "__Secure-1PSID", in: base) == "psid-value")
+        #expect(GeminiAppCookieHeader.value(named: "__Secure-1PSIDTS", in: base) == "old-ts")
+        #expect(GeminiAppCookieHeader.value(named: "MISSING", in: base) == nil)
+        #expect(
+            GeminiAppCookieHeader.rotateRequestHeader(from: base)
+                == "__Secure-1PSID=psid-value; __Secure-1PSIDTS=old-ts"
+        )
+        #expect(GeminiAppCookieHeader.rotateRequestHeader(from: "__Secure-1PSID=psid-only") == nil)
+
+        let parsed = GeminiAppCookieHeader.parseSetCookies([
+            "__Secure-1PSIDTS=new-ts; Path=/; Secure",
+            "__Secure-3PSIDTS=dead-ts; Max-Age=0; Path=/",
+            "SIDCC=fresh-sidcc; HttpOnly",
+            "SID=ignored-non-rotatable",
+        ])
+        #expect(parsed == [
+            "__Secure-1PSIDTS": "new-ts",
+            "SIDCC": "fresh-sidcc",
+        ])
+
+        let merged = GeminiAppCookieHeader.applyingOverlay(parsed, to: base)
+        #expect(
+            merged
+                == "__Secure-1PSID=psid-value; SID=sid-value; __Secure-1PSIDTS=new-ts; SAPISID=sapi; SIDCC=fresh-sidcc"
+        )
+    }
+
+    @Test
+    func geminiAppClientRotatesProactivelyOverClosedBrowserPolls() async throws {
+        let suite = "com.grokcursorusage.tests.geminiRotate.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = GeminiAppRotatedCookieStore(persistToKeychain: false)
+        let t0 = QuotaParsing.parseISODate("2026-12-18T12:00:00Z")!
+        let readyData = Data("""
+        [{"data":{"viewer":{"if_can_see_usage_limits":{"rpcs":{"getUsageInfo":{"subscriptionTier":"TIER1","pools":[{"poolType":"GXU_FIVE_HOURLY","percentageUsed":0.25,"gxu":{"windowRefreshesAt":"2026-12-18T16:00:00Z"}}]}}}}}}]
+        """.utf8)
+
+        let diskHeader1 = "__Secure-1PSID=psid1; SID=sid1; __Secure-1PSIDTS=ts1"
+        let rotateCalls = CallLog()
+        let queryHeaders = CallLog()
+
+        let r1 = await GeminiAppQuotaClient.fetchUsage(
+            defaults: defaults,
+            now: t0,
+            sessionsOverride: [diskHeader1],
+            rotationStore: store,
+            perform: { _, cookieHeader in
+                queryHeaders.add(cookieHeader)
+                return GeminiAppQuotaClient.Response(
+                    statusCode: 200,
+                    data: readyData,
+                    locationHeader: nil,
+                    setCookies: ["SIDCC=sidcc1"]
+                )
+            },
+            rotate: { pair in
+                rotateCalls.add(pair)
+                return nil
+            }
+        )
+        guard case .payload = r1 else {
+            Issue.record("Expected Poll 1 payload")
+            return
+        }
+        #expect(rotateCalls.entries.isEmpty)
+        #expect(queryHeaders.entries.last == diskHeader1)
+
+        let r2 = await GeminiAppQuotaClient.fetchUsage(
+            defaults: defaults,
+            now: t0.addingTimeInterval(300),
+            sessionsOverride: [diskHeader1],
+            rotationStore: store,
+            perform: { _, cookieHeader in
+                queryHeaders.add(cookieHeader)
+                return GeminiAppQuotaClient.Response(
+                    statusCode: 200,
+                    data: readyData,
+                    locationHeader: nil,
+                    setCookies: ["SIDCC=sidcc2"]
+                )
+            },
+            rotate: { pair in
+                rotateCalls.add(pair)
+                return nil
+            }
+        )
+        guard case .payload = r2 else {
+            Issue.record("Expected Poll 2 payload")
+            return
+        }
+        #expect(rotateCalls.entries.isEmpty)
+        #expect(GeminiAppCookieHeader.value(named: "SIDCC", in: queryHeaders.entries.last ?? "") == "sidcc1")
+        #expect(GeminiAppCookieHeader.value(named: "__Secure-1PSIDTS", in: queryHeaders.entries.last ?? "") == "ts1")
+
+        let r3 = await GeminiAppQuotaClient.fetchUsage(
+            defaults: defaults,
+            now: t0.addingTimeInterval(600),
+            sessionsOverride: [diskHeader1],
+            rotationStore: store,
+            perform: { _, cookieHeader in
+                queryHeaders.add(cookieHeader)
+                return GeminiAppQuotaClient.Response(
+                    statusCode: 200,
+                    data: readyData,
+                    locationHeader: nil,
+                    setCookies: ["SIDCC=sidcc3"]
+                )
+            },
+            rotate: { pair in
+                rotateCalls.add(pair)
+                return GeminiAppQuotaClient.Response(
+                    statusCode: 200,
+                    data: Data(),
+                    locationHeader: nil,
+                    setCookies: ["__Secure-1PSIDTS=ts2", "__Secure-1PSIDCC=cc2"]
+                )
+            }
+        )
+        guard case .payload = r3 else {
+            Issue.record("Expected Poll 3 payload")
+            return
+        }
+        #expect(rotateCalls.entries == ["__Secure-1PSID=psid1; __Secure-1PSIDTS=ts1"])
+        #expect(GeminiAppCookieHeader.value(named: "__Secure-1PSIDTS", in: queryHeaders.entries.last ?? "") == "ts2")
+        #expect(GeminiAppCookieHeader.value(named: "SIDCC", in: queryHeaders.entries.last ?? "") == "sidcc2")
+
+        let diskHeader2 = "__Secure-1PSID=psid1; SID=sid1; __Secure-1PSIDTS=ts3"
+        let r4 = await GeminiAppQuotaClient.fetchUsage(
+            defaults: defaults,
+            now: t0.addingTimeInterval(900),
+            sessionsOverride: [diskHeader2],
+            rotationStore: store,
+            perform: { _, cookieHeader in
+                queryHeaders.add(cookieHeader)
+                return GeminiAppQuotaClient.Response(
+                    statusCode: 200,
+                    data: readyData,
+                    locationHeader: nil,
+                    setCookies: []
+                )
+            },
+            rotate: { pair in
+                rotateCalls.add(pair)
+                return nil
+            }
+        )
+        guard case .payload = r4 else {
+            Issue.record("Expected Poll 4 payload")
+            return
+        }
+        #expect(rotateCalls.entries.count == 1)
+        #expect(queryHeaders.entries.last == diskHeader2)
+    }
+
+    @Test
+    func geminiAppClientRecoversOnAuthRejectionViaReactiveRotation() async throws {
+        let suite = "com.grokcursorusage.tests.geminiReactive.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = GeminiAppRotatedCookieStore(persistToKeychain: false)
+        let now = QuotaParsing.parseISODate("2026-12-18T12:00:00Z")!
+        let readyData = Data("""
+        [{"data":{"viewer":{"if_can_see_usage_limits":{"rpcs":{"getUsageInfo":{"subscriptionTier":"TIER1","pools":[{"poolType":"GXU_FIVE_HOURLY","percentageUsed":0.10,"gxu":{"windowRefreshesAt":"2026-12-18T16:00:00Z"}}]}}}}}}]
+        """.utf8)
+        let initialHeader = "__Secure-1PSID=psid1; __Secure-1PSIDTS=stale-ts"
+        let rotateCalls = CallLog()
+        let queryHeaders = CallLog()
+
+        let result = await GeminiAppQuotaClient.fetchUsage(
+            defaults: defaults,
+            now: now,
+            sessionsOverride: [initialHeader],
+            rotationStore: store,
+            perform: { _, cookieHeader in
+                queryHeaders.add(cookieHeader)
+                if GeminiAppCookieHeader.value(named: "__Secure-1PSIDTS", in: cookieHeader) == "fresh-ts" {
+                    return GeminiAppQuotaClient.Response(statusCode: 200, data: readyData)
+                }
+                return GeminiAppQuotaClient.Response(statusCode: 401, data: Data())
+            },
+            rotate: { pair in
+                rotateCalls.add(pair)
+                return GeminiAppQuotaClient.Response(
+                    statusCode: 200,
+                    data: Data(),
+                    setCookies: ["__Secure-1PSIDTS=fresh-ts"]
+                )
+            }
+        )
+        guard case .payload(let windows, let plan) = result else {
+            Issue.record("Expected reactive rotation recovery to succeed")
+            return
+        }
+        #expect(plan == "Gemini AI Pro")
+        #expect(windows.first?.displayedPercent == 10)
+        #expect(rotateCalls.entries == ["__Secure-1PSID=psid1; __Secure-1PSIDTS=stale-ts"])
+        #expect(queryHeaders.entries.count == 2)
+    }
+
+    @Test
+    @MainActor
+    func quotaMonitorServiceConnectionStateMarksExpiredServiceNeedsSignIn() async throws {
+        let suite = "com.grokcursorusage.tests.connState.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let selection = AIServiceSelectionStore(defaults: defaults, autoDetect: { [.geminiApp] })
+        let sources = QuotaRefreshSources(
+            periodUsage: { .noToken },
+            sandUsage: { .noToken },
+            grokBilling: { .unavailable },
+            hasGrokSession: { false },
+            geminiAppUsage: { .unavailable(GeminiAppUsageCopy.expired) }
+        )
+        let monitor = QuotaMonitor(
+            defaults: defaults,
+            notifier: QuotaAlertNotifier(defaults: defaults),
+            sources: sources,
+            services: selection,
+            fetchTimeout: .seconds(2)
+        )
+
+        #expect(
+            monitor.serviceConnectionState(for: .geminiApp, isEnabled: true, localState: .connected)
+                == .connected
+        )
+
+        await monitor.refresh()
+        #expect(
+            monitor.serviceConnectionState(for: .geminiApp, isEnabled: true, localState: .connected)
+                == .needsSignIn
+        )
+        #expect(
+            monitor.serviceConnectionState(for: .geminiApp, isEnabled: false, localState: .connected)
+                == .connected
+        )
+        #expect(
+            monitor.serviceConnectionState(for: .geminiApp, isEnabled: true, localState: .notInstalled)
+                == .notInstalled
+        )
+    }
+
+    @Test
     func grokCLIAuthPersistsRotatedRefreshTokenAtomicallyPreservingOtherFieldsAndPermissions() throws {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("grok-persist-\(UUID().uuidString)", isDirectory: true)

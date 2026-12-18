@@ -304,6 +304,51 @@ final class QuotaMonitor {
         }
     }
 
+    /// True when the monitor has finished fetching `service` and ended with an
+    /// unavailable reading rather than loading placeholders or a current reading.
+    func hasUnavailableReading(for service: AIService, now: Date = .now) -> Bool {
+        guard !hasReadyReading(for: service, now: now) else { return false }
+        switch service {
+        case .grok:
+            let grokBars = bars.filter { $0.kind == .superGrok }
+            return !grokBars.isEmpty && !grokBars.contains(where: \.isLoadingPlaceholder)
+        case .cursor:
+            let cursorBars = bars.filter {
+                $0.kind == .cursorModels || $0.kind == .otherModels || $0.kind == .grokBot
+            }
+            return !cursorBars.isEmpty && !cursorBars.contains(where: \.isLoadingPlaceholder)
+        case .claude:
+            return hasCompletedUnavailableWindow(in: claudeWindows)
+        case .gemini:
+            return hasCompletedUnavailableWindow(in: geminiWindows)
+        case .geminiApp:
+            return hasCompletedUnavailableWindow(in: geminiAppWindows)
+        case .openai:
+            return hasCompletedUnavailableWindow(in: openaiWindows)
+        case .copilot:
+            return hasCompletedUnavailableWindow(in: copilotWindows)
+        }
+    }
+
+    func serviceConnectionState(
+        for service: AIService,
+        isEnabled: Bool,
+        localState: ServiceConnectionState,
+        now: Date = .now
+    ) -> ServiceConnectionState {
+        if hasReadyReading(for: service, now: now) {
+            return .connected
+        }
+        if isEnabled, hasUnavailableReading(for: service, now: now), localState == .connected {
+            return .needsSignIn
+        }
+        return localState
+    }
+
+    private func hasCompletedUnavailableWindow<Window: PlanWindowReading>(in windows: [Window]) -> Bool {
+        !windows.isEmpty && !windows.contains(where: \.isLoading)
+    }
+
     private func scheduleWindowResetRefresh(now: Date = .now) {
         windowResetRefresh?.cancel()
         windowResetRefresh = nil
