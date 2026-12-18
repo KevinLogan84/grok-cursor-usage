@@ -1383,7 +1383,7 @@ enum AIService: String, CaseIterable, Codable, Identifiable, Sendable, Hashable 
         case .gemini:
             "Install Antigravity (`agy`) and sign in to your Google account. Shows Gemini and Claude & GPT limits when available."
         case .geminiApp:
-            "Sign in at gemini.google.com/usage in Safari (allow AI Usage Meter in Full Disk Access) or Google Chrome (allow “Chrome Safe Storage”), or paste a Cookie header below."
+            "Sign in directly inside AI Usage Meter (stays connected even with all browsers closed), or use Safari (allow AI Usage Meter in Full Disk Access) or a pasted Cookie header."
         case .openai:
             "Install the OpenAI Codex CLI and run `codex login` in Terminal. Reads `~/.codex/auth.json` locally."
         case .copilot:
@@ -2432,6 +2432,7 @@ enum GeminiAppUsageCopy {
     static let weeklyTitle = "Weekly"
     static let signIn = "Sign in at gemini.google.com/usage in Safari or Chrome, or paste a Cookie header"
     static let expired = "Gemini App sign-in expired — refresh gemini.google.com/usage in your browser or paste a Cookie header"
+    static let chromeDBSCExpired = "Chrome closed and its session expired — click Connect Gemini App to sign in directly (stays connected with Chrome closed)"
     static let verificationRequired = "Google requires browser verification — open gemini.google.com/usage in your browser, then refresh"
     static let rateLimited = "Gemini App usage is rate limited — try again shortly"
     static let noWindows = "This Google account reports no Gemini App usage windows"

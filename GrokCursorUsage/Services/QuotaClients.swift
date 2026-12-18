@@ -18,6 +18,12 @@ import os
 #if canImport(Security)
 import Security
 #endif
+#if os(macOS) && canImport(AppKit)
+import AppKit
+#endif
+#if os(macOS) && canImport(WebKit)
+import WebKit
+#endif
 
 /// Runs a helper process and kills it if it does not exit. sqlite3 -readonly
 /// can block forever without this. The Keychain is read with SecItem, not
@@ -3575,8 +3581,30 @@ enum CopilotQuotaClient {
 enum GeminiAppSettings {
     static let accountIndexKey = "com.grokcursorusage.geminiApp.accountIndex"
     static let hasManualCookieKey = "com.grokcursorusage.geminiApp.hasManualCookie"
+    static let hasWebSessionKey = "com.grokcursorusage.geminiApp.hasWebSession"
+    static let webSessionSyncedAtKey = "com.grokcursorusage.geminiApp.webSessionSyncedAt"
     static let keychainService = "com.grokcursorusage.geminiApp.cookie"
     static let keychainAccount = "gemini.google.com"
+
+    static func hasWebSession(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: hasWebSessionKey)
+    }
+
+    static func setHasWebSession(_ value: Bool, defaults: UserDefaults = .standard) {
+        defaults.set(value, forKey: hasWebSessionKey)
+    }
+
+    static func webSessionSyncedAt(defaults: UserDefaults = .standard) -> Date? {
+        defaults.object(forKey: webSessionSyncedAtKey) as? Date
+    }
+
+    static func setWebSessionSyncedAt(_ date: Date?, defaults: UserDefaults = .standard) {
+        if let date {
+            defaults.set(date, forKey: webSessionSyncedAtKey)
+        } else {
+            defaults.removeObject(forKey: webSessionSyncedAtKey)
+        }
+    }
 
     static func accountIndex(defaults: UserDefaults = .standard) -> String {
         let raw = defaults.string(forKey: accountIndexKey)?
@@ -3904,12 +3932,14 @@ actor GeminiAppRotatedCookieStore {
     static let keychainAccount = "v1"
     static let proactiveRotationInterval: TimeInterval = 10 * 60
     static let minimumRetryInterval: TimeInterval = 65
+    static let unsupportedRotationBackoff: TimeInterval = 30 * 60
     static let maxEntries = 8
 
     struct Entry: Codable, Sendable, Equatable {
         var sourcePsidtsHash: String
         var rotatedAt: Date
         var lastRotateAttemptAt: Date?
+        var rotationUnsupportedUntil: Date? = nil
         var cookies: [String: String]
     }
 
@@ -3949,6 +3979,30 @@ actor GeminiAppRotatedCookieStore {
         trimAndSave()
     }
 
+    func markRotationUnsupported(
+        for psidHash: String,
+        sourcePsidtsHash: String,
+        fallbackRotatedAt: Date,
+        until: Date,
+        at now: Date
+    ) {
+        ensureLoaded()
+        if var existing = entries[psidHash], existing.sourcePsidtsHash == sourcePsidtsHash {
+            existing.lastRotateAttemptAt = now
+            existing.rotationUnsupportedUntil = until
+            entries[psidHash] = existing
+        } else {
+            entries[psidHash] = Entry(
+                sourcePsidtsHash: sourcePsidtsHash,
+                rotatedAt: fallbackRotatedAt,
+                lastRotateAttemptAt: now,
+                rotationUnsupportedUntil: until,
+                cookies: [:]
+            )
+        }
+        trimAndSave()
+    }
+
     func upsert(
         psidHash: String,
         sourcePsidtsHash: String,
@@ -3969,6 +4023,7 @@ actor GeminiAppRotatedCookieStore {
             }
             if psidtsWasRotated {
                 existing.rotatedAt = now
+                existing.rotationUnsupportedUntil = nil
             }
             entries[psidHash] = existing
         } else {
@@ -3976,6 +4031,7 @@ actor GeminiAppRotatedCookieStore {
                 sourcePsidtsHash: sourcePsidtsHash,
                 rotatedAt: psidtsWasRotated ? now : initialRotatedAt,
                 lastRotateAttemptAt: nil,
+                rotationUnsupportedUntil: nil,
                 cookies: filtered
             )
         }
@@ -4388,6 +4444,303 @@ enum GeminiAppBrowserCookies {
     }
 }
 
+enum GeminiAppHTTPCookieFilter {
+    static func cookieHeader(from cookies: [HTTPCookie], now: Date = .now) -> String? {
+        let live = cookies.filter { cookie in
+            guard GeminiAppBrowserCookies.isAllowedHost(cookie.domain),
+                  GeminiAppBrowserCookies.isAllowedPath(cookie.path),
+                  !cookie.name.isEmpty,
+                  !cookie.value.isEmpty
+            else { return false }
+            if let expiresDate = cookie.expiresDate, expiresDate <= now {
+                return false
+            }
+            return true
+        }
+        let ordered = live.sorted { lhs, rhs in
+            let leftGemini = lhs.domain.lowercased().contains("gemini.google.com")
+            let rightGemini = rhs.domain.lowercased().contains("gemini.google.com")
+            if leftGemini != rightGemini { return leftGemini }
+            if lhs.path.count != rhs.path.count { return lhs.path.count > rhs.path.count }
+            return lhs.name < rhs.name
+        }
+        var seen = Set<String>()
+        let deduped = ordered.filter { seen.insert($0.name).inserted }
+        guard deduped.contains(where: { GeminiAppBrowserCookies.authCookieNames.contains($0.name) }) else {
+            return nil
+        }
+        return deduped.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    }
+}
+
+#if os(macOS) && canImport(WebKit) && canImport(AppKit)
+@MainActor
+final class GeminiAppWebSession {
+    static let shared = GeminiAppWebSession()
+    static let safariUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Safari/605.1.15"
+    static let usageURL = URL(string: "https://gemini.google.com/usage")!
+    static let silentRefreshCooldown: TimeInterval = 15 * 60
+
+    private var signInController: GeminiAppSignInWindowController?
+    private var lastSilentRefreshAt: Date?
+    private var silentRefreshInFlight = false
+
+    func currentSession(
+        syncedAt: Date?,
+        now: Date = .now
+    ) async -> GeminiAppBrowserCookies.Session? {
+        let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        guard let header = GeminiAppHTTPCookieFilter.cookieHeader(from: cookies, now: now) else {
+            return nil
+        }
+        return GeminiAppBrowserCookies.Session(
+            source: "webkit",
+            header: header,
+            psidtsUpdatedAt: syncedAt
+        )
+    }
+
+    func presentSignInWindow(onSignedIn: @escaping @MainActor () -> Void) {
+        if let existing = signInController {
+            NSApp.activate(ignoringOtherApps: true)
+            existing.window?.makeKeyAndOrderFront(nil)
+            return
+        }
+        let controller = GeminiAppSignInWindowController(
+            onSignedIn: onSignedIn,
+            onClosed: { [weak self] in
+                self?.signInController = nil
+            }
+        )
+        signInController = controller
+        NSApp.activate(ignoringOtherApps: true)
+        controller.showWindow(nil)
+        controller.window?.makeKeyAndOrderFront(nil)
+    }
+
+    func signOut(defaults: UserDefaults = .standard) async {
+        GeminiAppSettings.setHasWebSession(false, defaults: defaults)
+        GeminiAppSettings.setWebSessionSyncedAt(nil, defaults: defaults)
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        let cookies = await store.allCookies()
+        for cookie in cookies where cookie.domain.lowercased().contains("google.com") {
+            await store.deleteCookie(cookie)
+        }
+    }
+
+    func refreshSilentlyIfNeeded(
+        previousPsidts: String?,
+        now: Date = .now
+    ) async -> GeminiAppBrowserCookies.Session? {
+        guard signInController == nil,
+              !silentRefreshInFlight
+        else { return nil }
+        if let lastSilentRefreshAt,
+           now.timeIntervalSince(lastSilentRefreshAt) < Self.silentRefreshCooldown {
+            return nil
+        }
+
+        silentRefreshInFlight = true
+        lastSilentRefreshAt = now
+        defer { silentRefreshInFlight = false }
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), configuration: config)
+        webView.customUserAgent = Self.safariUserAgent
+        defer {
+            webView.stopLoading()
+            webView.navigationDelegate = nil
+            webView.uiDelegate = nil
+        }
+
+        webView.load(URLRequest(url: Self.usageURL))
+
+        for _ in 0..<24 {
+            try? await Task.sleep(for: .milliseconds(500))
+            if Task.isCancelled { break }
+
+            let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+            if let header = GeminiAppHTTPCookieFilter.cookieHeader(from: cookies, now: .now),
+               let newTs = GeminiAppCookieHeader.value(named: "__Secure-1PSIDTS", in: header),
+               !newTs.isEmpty,
+               newTs != previousPsidts {
+                return GeminiAppBrowserCookies.Session(
+                    source: "webkit",
+                    header: header,
+                    psidtsUpdatedAt: .now
+                )
+            }
+
+            if !webView.isLoading,
+               let url = webView.url,
+               let host = url.host?.lowercased(),
+               host == "accounts.google.com" {
+                let path = url.path.lowercased()
+                if path.contains("/signin") || path.contains("/accountchooser") || path.contains("/servicelogin") {
+                    break
+                }
+            }
+        }
+        return nil
+    }
+}
+
+@MainActor
+final class GeminiAppSignInWindowController: NSWindowController, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
+    private let webView: WKWebView
+    private let onSignedIn: @MainActor () -> Void
+    private let onClosed: @MainActor () -> Void
+    private var didComplete = false
+    private var verifying = false
+
+    init(
+        onSignedIn: @escaping @MainActor () -> Void,
+        onClosed: @escaping @MainActor () -> Void
+    ) {
+        self.onSignedIn = onSignedIn
+        self.onClosed = onClosed
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        webView.customUserAgent = GeminiAppWebSession.safariUserAgent
+        self.webView = webView
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 540, height: 680),
+            styleMask: [.titled, .closable, .resizable, .miniaturizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Sign in to Gemini App"
+        window.isReleasedWhenClosed = false
+        window.center()
+
+        super.init(window: window)
+
+        window.delegate = self
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+
+        let contentView = NSView()
+        contentView.translatesAutoresizingMaskIntoConstraints = false
+        window.contentView = contentView
+
+        let label = NSTextField(labelWithString: "Sign in to Google to connect Gemini App (stays active when browsers are closed).")
+        label.font = NSFont.systemFont(ofSize: 12)
+        label.textColor = .secondaryLabelColor
+        label.lineBreakMode = .byWordWrapping
+        label.maximumNumberOfLines = 2
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let doneButton = NSButton(title: "Done", target: self, action: #selector(handleDoneClicked))
+        doneButton.bezelStyle = .rounded
+        doneButton.keyEquivalent = "\r"
+
+        let headerBar = NSStackView(views: [label, doneButton])
+        headerBar.translatesAutoresizingMaskIntoConstraints = false
+        headerBar.orientation = .horizontal
+        headerBar.alignment = .centerY
+        headerBar.spacing = 10
+        headerBar.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
+
+        let divider = NSBox()
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        divider.boxType = .separator
+
+        contentView.addSubview(headerBar)
+        contentView.addSubview(divider)
+        contentView.addSubview(webView)
+
+        NSLayoutConstraint.activate([
+            headerBar.topAnchor.constraint(equalTo: contentView.topAnchor),
+            headerBar.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            headerBar.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+
+            divider.topAnchor.constraint(equalTo: headerBar.bottomAnchor),
+            divider.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            divider.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+
+            webView.topAnchor.constraint(equalTo: divider.bottomAnchor),
+            webView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+        ])
+
+        webView.load(URLRequest(url: GeminiAppWebSession.usageURL))
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    @objc private func handleDoneClicked() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let cookies = await self.webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+            if GeminiAppHTTPCookieFilter.cookieHeader(from: cookies) != nil, !self.didComplete {
+                self.didComplete = true
+                GeminiAppSettings.setHasWebSession(true)
+                GeminiAppSettings.setWebSessionSyncedAt(.now)
+                self.onSignedIn()
+            }
+            self.window?.close()
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if navigationAction.targetFrame == nil {
+            webView.load(navigationAction.request)
+        }
+        return nil
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard !didComplete,
+              !verifying,
+              webView.url?.host?.lowercased() == "gemini.google.com"
+        else { return }
+        verifying = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let cookies = await self.webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+            guard let header = GeminiAppHTTPCookieFilter.cookieHeader(from: cookies),
+                  GeminiAppCookieHeader.value(named: "__Secure-1PSID", in: header) != nil,
+                  GeminiAppCookieHeader.value(named: "__Secure-1PSIDTS", in: header) != nil
+            else {
+                self.verifying = false
+                return
+            }
+            let check = await GeminiAppQuotaClient.fetchUsage(sessionsOverride: [header])
+            if case .payload = check, !self.didComplete {
+                self.didComplete = true
+                GeminiAppSettings.setHasWebSession(true)
+                GeminiAppSettings.setWebSessionSyncedAt(.now)
+                self.onSignedIn()
+                self.window?.close()
+            } else {
+                self.verifying = false
+            }
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        onClosed()
+    }
+}
+#endif
+
 enum GeminiAppUsageFetch: Sendable, Equatable {
     case payload(windows: [ServiceWindowReading], plan: String?)
     case unavailable(String)
@@ -4458,6 +4811,9 @@ enum GeminiAppQuotaClient {
         if GeminiAppSettings.hasManualCookie(defaults: defaults) {
             return true
         }
+        if GeminiAppSettings.hasWebSession(defaults: defaults) {
+            return true
+        }
         if !GeminiAppBrowserCookies.safariCookieHeaders(userHome: userHome, now: now).isEmpty {
             return true
         }
@@ -4487,9 +4843,11 @@ enum GeminiAppQuotaClient {
         now: Date = .now,
         secrets: ChromeSafeStorageSecrets = .shared,
         sessionsOverride: [String]? = nil,
+        candidateSessionsOverride: [GeminiAppBrowserCookies.Session]? = nil,
         rotationStore: GeminiAppRotatedCookieStore? = nil,
         perform: (@Sendable (URL, String) async -> Response?)? = nil,
-        rotate: (@Sendable (String) async -> Response?)? = nil
+        rotate: (@Sendable (String) async -> Response?)? = nil,
+        silentWebRefresh: (@Sendable (String?) async -> GeminiAppBrowserCookies.Session?)? = nil
     ) async -> GeminiAppUsageFetch {
         let prefixes = GeminiAppSettings.accountPrefixes(
             accountIndex: GeminiAppSettings.accountIndex(defaults: defaults)
@@ -4498,7 +4856,11 @@ enum GeminiAppQuotaClient {
         let candidateSessions: [GeminiAppBrowserCookies.Session]
         let chromeKeychainDenied: Bool
         let permissionsBlocked: Bool
-        if let sessionsOverride {
+        if let candidateSessionsOverride {
+            candidateSessions = candidateSessionsOverride
+            chromeKeychainDenied = false
+            permissionsBlocked = false
+        } else if let sessionsOverride {
             candidateSessions = sessionsOverride.map {
                 GeminiAppBrowserCookies.Session(source: "override", header: $0, psidtsUpdatedAt: nil)
             }
@@ -4509,6 +4871,20 @@ enum GeminiAppQuotaClient {
             let manual = GeminiAppSettings.loadManualCookieHeader(defaults: defaults)
             if let manual {
                 collected.append(GeminiAppBrowserCookies.Session(source: "manual", header: manual, psidtsUpdatedAt: nil))
+            }
+            let webkitSession: GeminiAppBrowserCookies.Session?
+            #if os(macOS) && canImport(WebKit) && canImport(AppKit)
+            if GeminiAppSettings.hasWebSession(defaults: defaults) {
+                let syncedAt = GeminiAppSettings.webSessionSyncedAt(defaults: defaults)
+                webkitSession = await GeminiAppWebSession.shared.currentSession(syncedAt: syncedAt, now: now)
+            } else {
+                webkitSession = nil
+            }
+            #else
+            webkitSession = nil
+            #endif
+            if let webkitSession {
+                collected.append(webkitSession)
             }
             let safariFiles = GeminiAppBrowserCookies.safariCookieFiles(userHome: userHome)
             let safariSessions = GeminiAppBrowserCookies.safariSessions(userHome: userHome, now: now)
@@ -4527,13 +4903,16 @@ enum GeminiAppQuotaClient {
 
             #if canImport(OSLog)
             log.notice(
-                "sources manual=\(manual != nil, privacy: .public) safariFiles=\(safariFiles.count, privacy: .public) safariHeaders=\(safariSessions.count, privacy: .public) safariBlocked=\(safariBlocked, privacy: .public) chromeDBs=\(chrome.dbCount, privacy: .public) chromeHeaders=\(chrome.sessions.count, privacy: .public) chromeBlocked=\(chromeBlocked, privacy: .public) chromeKeychainDenied=\(chrome.keychainDenied, privacy: .public)"
+                "sources manual=\(manual != nil, privacy: .public) webkit=\(webkitSession != nil, privacy: .public) safariFiles=\(safariFiles.count, privacy: .public) safariHeaders=\(safariSessions.count, privacy: .public) safariBlocked=\(safariBlocked, privacy: .public) chromeDBs=\(chrome.dbCount, privacy: .public) chromeHeaders=\(chrome.sessions.count, privacy: .public) chromeBlocked=\(chromeBlocked, privacy: .public) chromeKeychainDenied=\(chrome.keychainDenied, privacy: .public)"
             )
             #endif
         }
 
-        let activeStore: GeminiAppRotatedCookieStore? = rotationStore ?? (sessionsOverride == nil ? .shared : nil)
+        let isCustomOverride = (sessionsOverride != nil || candidateSessionsOverride != nil)
+        let activeStore: GeminiAppRotatedCookieStore? = rotationStore ?? (isCustomOverride ? nil : .shared)
 
+        let onlyChromeSource = !candidateSessions.isEmpty && candidateSessions.allSatisfy { $0.source == "chrome" }
+        var chromeDBSCRefusedRotation = false
         var attempted = false
         var fallbackFailure: GeminiAppUsageFetch?
 
@@ -4591,10 +4970,15 @@ enum GeminiAppQuotaClient {
             let lastAttempt = sameDiskSource ? cached?.lastRotateAttemptAt : nil
             let canAttemptRotate = lastAttempt == nil
                 || now.timeIntervalSince(lastAttempt!) >= GeminiAppRotatedCookieStore.minimumRetryInterval
+            var rotationUnsupported = sameDiskSource && (cached?.rotationUnsupportedUntil.map { $0 > now } ?? false)
+            if rotationUnsupported, candidate.source == "chrome" {
+                chromeDBSCRefusedRotation = true
+            }
             var didAttemptRotateThisFetch = false
 
             if let activeStore,
                let psidHash,
+               !rotationUnsupported,
                now.timeIntervalSince(baselineRotatedAt) >= GeminiAppRotatedCookieStore.proactiveRotationInterval,
                canAttemptRotate,
                GeminiAppCookieHeader.rotateRequestHeader(from: workingHeader) != nil {
@@ -4614,16 +4998,31 @@ enum GeminiAppQuotaClient {
                     "rotate stage=proactive source=\(candidate.source, privacy: .public) status=\(rotStatus, privacy: .public) gotPsidts=\(gotPsidts, privacy: .public)"
                 )
                 #endif
-                if rotResp?.statusCode == 200, !rotated.isEmpty {
-                    await activeStore.upsert(
-                        psidHash: psidHash,
-                        sourcePsidtsHash: diskPsidtsHash,
-                        newCookies: rotated,
-                        psidtsWasRotated: gotPsidts,
-                        initialRotatedAt: baselineRotatedAt,
-                        now: now
-                    )
-                    workingHeader = GeminiAppCookieHeader.applyingOverlay(rotated, to: workingHeader)
+                if rotResp?.statusCode == 200 {
+                    if !rotated.isEmpty {
+                        await activeStore.upsert(
+                            psidHash: psidHash,
+                            sourcePsidtsHash: diskPsidtsHash,
+                            newCookies: rotated,
+                            psidtsWasRotated: gotPsidts,
+                            initialRotatedAt: baselineRotatedAt,
+                            now: now
+                        )
+                        workingHeader = GeminiAppCookieHeader.applyingOverlay(rotated, to: workingHeader)
+                    }
+                    if !gotPsidts {
+                        rotationUnsupported = true
+                        await activeStore.markRotationUnsupported(
+                            for: psidHash,
+                            sourcePsidtsHash: diskPsidtsHash,
+                            fallbackRotatedAt: baselineRotatedAt,
+                            until: now.addingTimeInterval(GeminiAppRotatedCookieStore.unsupportedRotationBackoff),
+                            at: now
+                        )
+                        if candidate.source == "chrome" {
+                            chromeDBSCRefusedRotation = true
+                        }
+                    }
                 } else if rotResp?.statusCode == 401 || rotResp?.statusCode == 403, sameDiskSource {
                     await activeStore.remove(for: psidHash)
                     workingHeader = candidate.header
@@ -4657,6 +5056,7 @@ enum GeminiAppQuotaClient {
             case .authRejected:
                 var stillAuthRejected = true
                 if !didAttemptRotateThisFetch,
+                   !rotationUnsupported,
                    let activeStore,
                    let psidHash,
                    canAttemptRotate,
@@ -4679,7 +5079,19 @@ enum GeminiAppQuotaClient {
                         "rotate stage=reactive source=\(candidate.source, privacy: .public) status=\(rotStatus, privacy: .public) gotPsidts=\(gotFreshPsidts, privacy: .public)"
                     )
                     #endif
-                    if rotResp?.statusCode == 200, gotFreshPsidts {
+                    if rotResp?.statusCode == 200, newTs == nil {
+                        rotationUnsupported = true
+                        await activeStore.markRotationUnsupported(
+                            for: psidHash,
+                            sourcePsidtsHash: diskPsidtsHash,
+                            fallbackRotatedAt: baselineRotatedAt,
+                            until: now.addingTimeInterval(GeminiAppRotatedCookieStore.unsupportedRotationBackoff),
+                            at: now
+                        )
+                        if candidate.source == "chrome" {
+                            chromeDBSCRefusedRotation = true
+                        }
+                    } else if rotResp?.statusCode == 200, gotFreshPsidts {
                         await activeStore.upsert(
                             psidHash: psidHash,
                             sourcePsidtsHash: diskPsidtsHash,
@@ -4714,6 +5126,68 @@ enum GeminiAppQuotaClient {
                         case .authRejected:
                             stillAuthRejected = true
                         }
+                    }
+                }
+
+                if stillAuthRejected, candidate.source == "webkit" {
+                    let currentPsidts = GeminiAppCookieHeader.value(named: "__Secure-1PSIDTS", in: workingHeader) ?? diskPsidts
+                    let refreshed: GeminiAppBrowserCookies.Session?
+                    if let silentWebRefresh {
+                        refreshed = await silentWebRefresh(currentPsidts)
+                    } else if !isCustomOverride, GeminiAppSettings.hasWebSession(defaults: defaults) {
+                        #if os(macOS) && canImport(WebKit) && canImport(AppKit)
+                        if let updated = await GeminiAppWebSession.shared.refreshSilentlyIfNeeded(
+                            previousPsidts: currentPsidts,
+                            now: now
+                        ) {
+                            GeminiAppSettings.setWebSessionSyncedAt(updated.psidtsUpdatedAt, defaults: defaults)
+                            refreshed = updated
+                        } else {
+                            refreshed = nil
+                        }
+                        #else
+                        refreshed = nil
+                        #endif
+                    } else {
+                        refreshed = nil
+                    }
+                    if let refreshed, refreshed.header != workingHeader {
+                        #if canImport(OSLog)
+                        log.notice("webkit-refresh source=webkit recovered=true")
+                        #endif
+                        let refreshedOutcome = await attemptPrefixes(
+                            prefixes: prefixes,
+                            header: refreshed.header,
+                            source: "webkit",
+                            now: now,
+                            perform: perform
+                        )
+                        switch refreshedOutcome {
+                        case .payload(let windows, let plan, let setCookies):
+                            let refreshedPsidHash = GeminiAppCookieHeader.value(named: "__Secure-1PSID", in: refreshed.header)
+                                .map(GeminiAppCookieHeader.sha256Hex) ?? psidHash
+                            let refreshedDiskHash = GeminiAppCookieHeader.value(named: "__Secure-1PSIDTS", in: refreshed.header)
+                                .map(GeminiAppCookieHeader.sha256Hex) ?? ""
+                            await seedStoreOnReady(
+                                headerUsed: refreshed.header,
+                                responseSetCookies: setCookies,
+                                psidHash: refreshedPsidHash,
+                                diskPsidtsHash: refreshedDiskHash,
+                                baselineRotatedAt: refreshed.psidtsUpdatedAt ?? now
+                            )
+                            return .payload(windows: windows, plan: plan)
+                        case .terminalUnavailable(let fetch):
+                            return fetch
+                        case .nonAuthFailure(let fetch):
+                            recordFallbackIfNeeded(fetch)
+                            stillAuthRejected = false
+                        case .authRejected:
+                            break
+                        }
+                    } else {
+                        #if canImport(OSLog)
+                        log.notice("webkit-refresh source=webkit recovered=false")
+                        #endif
                     }
                 }
 
@@ -4753,6 +5227,9 @@ enum GeminiAppQuotaClient {
             return fallbackFailure
         }
         if attempted {
+            if onlyChromeSource && chromeDBSCRefusedRotation {
+                return .unavailable(GeminiAppUsageCopy.chromeDBSCExpired)
+            }
             return .unavailable(GeminiAppUsageCopy.expired)
         }
         if chromeKeychainDenied {

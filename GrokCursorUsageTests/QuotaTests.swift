@@ -3980,6 +3980,167 @@ private func hungCommandScript() throws -> URL {
     }
 
     @Test
+    func geminiAppHTTPCookieFilterDeduplicatesAndFiltersAllowedHosts() throws {
+        let now = QuotaParsing.parseISODate("2026-12-18T12:00:00Z")!
+        func makeCookie(
+            domain: String,
+            path: String = "/",
+            name: String,
+            value: String,
+            expires: Date? = nil
+        ) throws -> HTTPCookie {
+            var props: [HTTPCookiePropertyKey: Any] = [
+                .domain: domain,
+                .path: path,
+                .name: name,
+                .value: value,
+                .secure: "TRUE",
+            ]
+            if let expires {
+                props[.expires] = expires
+            }
+            return try #require(HTTPCookie(properties: props))
+        }
+
+        let noAuth = try [
+            makeCookie(domain: "gemini.google.com", name: "COMPASS", value: "abc"),
+        ]
+        #expect(GeminiAppHTTPCookieFilter.cookieHeader(from: noAuth, now: now) == nil)
+
+        let cookies = try [
+            makeCookie(domain: ".google.com", path: "/", name: "__Secure-1PSID", value: "broad-psid"),
+            makeCookie(domain: "gemini.google.com", path: "/", name: "__Secure-1PSID", value: "gemini-psid"),
+            makeCookie(domain: ".google.com", path: "/", name: "__Secure-1PSIDTS", value: "live-ts", expires: now.addingTimeInterval(3600)),
+            makeCookie(domain: ".google.com", path: "/", name: "SIDCC", value: "expired-sidcc", expires: now.addingTimeInterval(-60)),
+            makeCookie(domain: "mail.google.com", path: "/", name: "SID", value: "mail-sid"),
+            makeCookie(domain: "accounts.google.com", path: "/", name: "LSID", value: "acct-lsid"),
+            makeCookie(domain: ".google.com", path: "/mail", name: "GMAIL_ONLY", value: "skip"),
+        ]
+        let header = try #require(GeminiAppHTTPCookieFilter.cookieHeader(from: cookies, now: now))
+        #expect(GeminiAppCookieHeader.value(named: "__Secure-1PSID", in: header) == "gemini-psid")
+        #expect(GeminiAppCookieHeader.value(named: "__Secure-1PSIDTS", in: header) == "live-ts")
+        #expect(GeminiAppCookieHeader.value(named: "SIDCC", in: header) == nil)
+        #expect(GeminiAppCookieHeader.value(named: "SID", in: header) == nil)
+        #expect(GeminiAppCookieHeader.value(named: "LSID", in: header) == nil)
+        #expect(GeminiAppCookieHeader.value(named: "GMAIL_ONLY", in: header) == nil)
+    }
+
+    @Test
+    func geminiAppClientBacksOffOnChromeDBSCAndShowsActionableCopy() async throws {
+        let suite = "com.grokcursorusage.tests.geminiDBSC.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = GeminiAppRotatedCookieStore(persistToKeychain: false)
+        let t0 = QuotaParsing.parseISODate("2026-12-18T12:00:00Z")!
+        let sessionUpdated = t0.addingTimeInterval(-650)
+        let readyData = Data("""
+        [{"data":{"viewer":{"if_can_see_usage_limits":{"rpcs":{"getUsageInfo":{"subscriptionTier":"TIER1","pools":[{"poolType":"GXU_FIVE_HOURLY","percentageUsed":0.15,"gxu":{"windowRefreshesAt":"2026-12-18T16:00:00Z"}}]}}}}}}]
+        """.utf8)
+        let chromeSession = GeminiAppBrowserCookies.Session(
+            source: "chrome",
+            header: "__Secure-1PSID=psid-chrome; __Secure-1PSIDTS=ts-chrome",
+            psidtsUpdatedAt: sessionUpdated
+        )
+        let rotateCalls = CallLog()
+
+        // Poll 1: RotateCookies returns 200 with ONLY __Secure-1PSIDCC (gotPsidts=false).
+        let r1 = await GeminiAppQuotaClient.fetchUsage(
+            defaults: defaults,
+            now: t0,
+            candidateSessionsOverride: [chromeSession],
+            rotationStore: store,
+            perform: { _, _ in
+                GeminiAppQuotaClient.Response(statusCode: 200, data: readyData)
+            },
+            rotate: { pair in
+                rotateCalls.add(pair)
+                return GeminiAppQuotaClient.Response(
+                    statusCode: 200,
+                    data: Data(),
+                    setCookies: ["__Secure-1PSIDCC=cc-only"]
+                )
+            }
+        )
+        guard case .payload = r1 else {
+            Issue.record("Expected Poll 1 to still return ready payload during Chrome grace window")
+            return
+        }
+        #expect(rotateCalls.entries.count == 1)
+
+        // Poll 2 (+300s, still within 30m DBSC backoff): does NOT call RotateCookies again.
+        // When Chrome session expires (401), reports actionable Chrome DBSC message.
+        let r2 = await GeminiAppQuotaClient.fetchUsage(
+            defaults: defaults,
+            now: t0.addingTimeInterval(300),
+            candidateSessionsOverride: [chromeSession],
+            rotationStore: store,
+            perform: { _, _ in
+                GeminiAppQuotaClient.Response(statusCode: 401, data: Data())
+            },
+            rotate: { pair in
+                rotateCalls.add(pair)
+                return GeminiAppQuotaClient.Response(statusCode: 200, data: Data())
+            }
+        )
+        #expect(rotateCalls.entries.count == 1)
+        #expect(r2 == .unavailable(GeminiAppUsageCopy.chromeDBSCExpired))
+    }
+
+    @Test
+    func geminiAppClientRecoversWebKitSessionViaSilentRefreshAfterSleep() async throws {
+        let suite = "com.grokcursorusage.tests.geminiWebKitRecover.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = GeminiAppRotatedCookieStore(persistToKeychain: false)
+        let now = QuotaParsing.parseISODate("2026-12-18T12:00:00Z")!
+        let staleSession = GeminiAppBrowserCookies.Session(
+            source: "webkit",
+            header: "__Secure-1PSID=psid-wk; __Secure-1PSIDTS=stale-wk-ts",
+            psidtsUpdatedAt: now.addingTimeInterval(-3 * 60 * 60)
+        )
+        let readyData = Data("""
+        [{"data":{"viewer":{"if_can_see_usage_limits":{"rpcs":{"getUsageInfo":{"subscriptionTier":"TIER1","pools":[{"poolType":"GXU_FIVE_HOURLY","percentageUsed":0.22,"gxu":{"windowRefreshesAt":"2026-12-18T16:00:00Z"}}]}}}}}}]
+        """.utf8)
+        let silentRefreshCalls = CallLog()
+
+        let result = await GeminiAppQuotaClient.fetchUsage(
+            defaults: defaults,
+            now: now,
+            candidateSessionsOverride: [staleSession],
+            rotationStore: store,
+            perform: { _, cookieHeader in
+                if GeminiAppCookieHeader.value(named: "__Secure-1PSIDTS", in: cookieHeader) == "fresh-wk-ts" {
+                    return GeminiAppQuotaClient.Response(statusCode: 200, data: readyData)
+                }
+                return GeminiAppQuotaClient.Response(statusCode: 401, data: Data())
+            },
+            rotate: { _ in
+                // Both RotateCookies and old TS failed after multi-hour laptop sleep.
+                GeminiAppQuotaClient.Response(statusCode: 401, data: Data())
+            },
+            silentWebRefresh: { previousPsidts in
+                silentRefreshCalls.add(previousPsidts ?? "nil")
+                return GeminiAppBrowserCookies.Session(
+                    source: "webkit",
+                    header: "__Secure-1PSID=psid-wk; __Secure-1PSIDTS=fresh-wk-ts",
+                    psidtsUpdatedAt: now
+                )
+            }
+        )
+        #expect(silentRefreshCalls.entries == ["stale-wk-ts"])
+        guard case .payload(let windows, let plan) = result else {
+            Issue.record("Expected silent WebKit refresh to recover expired session")
+            return
+        }
+        #expect(plan == "Gemini AI Pro")
+        #expect(windows.first?.displayedPercent == 22)
+    }
+
+    @Test
     @MainActor
     func quotaMonitorServiceConnectionStateMarksExpiredServiceNeedsSignIn() async throws {
         let suite = "com.grokcursorusage.tests.connState.\(UUID().uuidString)"

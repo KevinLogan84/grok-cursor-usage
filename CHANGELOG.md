@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.3] - 2026-12-18
+
+### Fixed
+
+- Added built-in persistent Apple WebKit **Gemini App** sign-in (`Sign in` / `Re-sign in` / `Sign Out` in **Services**) that stores no cookies in Chrome DBSC, requires no Full Disk Access or Chrome Keychain prompts, proactively rotates `__Secure-1PSIDTS` even with all browsers closed, and silently self-heals via an offscreen WebKit refresh if a session expires during sleep.
+- Added Chrome Device Bound Session Credentials (`DBSC`) detection (`RotateCookies` returning `200` without a new `__Secure-1PSIDTS`) with a 30-minute backoff and actionable **Connect Gemini App** messaging when Chrome closes and expires.
+
 ## [2.3.2] - 2026-12-18
 
 ### Fixed

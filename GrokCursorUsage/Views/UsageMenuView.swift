@@ -45,6 +45,7 @@ struct UsageMenuView: View {
     @State private var geminiAppAccountIndex: String = GeminiAppSettings.accountIndex()
     @State private var geminiAppCookieDraft = ""
     @State private var hasManualGeminiAppCookie: Bool = GeminiAppSettings.hasManualCookie()
+    @State private var hasGeminiAppWebSession: Bool = GeminiAppSettings.hasWebSession()
     private let timeZoneOptions = TimeZonePreference.allOptions()
 
     private var scale: Double { appearance.interfaceScale }
@@ -370,10 +371,34 @@ struct UsageMenuView: View {
 
             HStack(spacing: points(6)) {
                 if service == .geminiApp {
-                    Button(service.installButtonTitle) {
-                        ServiceConnectHelper.openInstallPage(for: service)
+                    Button(hasGeminiAppWebSession ? "Re-sign in" : "Sign in") {
+                        GeminiAppWebSession.shared.presentSignInWindow {
+                            hasGeminiAppWebSession = GeminiAppSettings.hasWebSession()
+                            if !services.isEnabled(.geminiApp) {
+                                services.setEnabled(.geminiApp, true)
+                                quotas.handleServiceSelectionChanged()
+                            } else {
+                                Task { await quotas.refresh(userInitiated: true) }
+                            }
+                        }
                     }
                     .glassProminentButton(compact: true)
+                    if hasGeminiAppWebSession {
+                        Button("Sign Out") {
+                            Task {
+                                await GeminiAppWebSession.shared.signOut()
+                                hasGeminiAppWebSession = false
+                                if services.isEnabled(.geminiApp) {
+                                    await quotas.refresh(userInitiated: true)
+                                }
+                            }
+                        }
+                        .glassPlainButton(compact: true)
+                    }
+                    Button("Open in Browser") {
+                        ServiceConnectHelper.openInstallPage(for: service)
+                    }
+                    .glassPlainButton(compact: true)
                     if appInstalled {
                         Button("Open App") {
                             ServiceConnectHelper.openApp(for: service)
